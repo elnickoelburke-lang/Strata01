@@ -1,0 +1,8 @@
+{
+  "name": "Strata — Seamless Multi-Path Bonding",
+  "description": "Interactive transport layer simulator and protocol workbench for live multi-path traffic bonding across 5G, Wi-Fi, and direct-to-phone satellites.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
