@@ -25,7 +25,7 @@ type HmacSha256 = Hmac<Sha256>;
 /// Appends a 32-byte HMAC-SHA-256 authentication tag over `strata_frame` using `session_token`.
 /// Authenticates every raw UDP datagram without ever placing the bearer token on the wire.
 pub fn sign_udp_datagram(strata_frame: &[u8], session_token: &str) -> Vec<u8> {
-    let mut mac = HmacSha256::new_from_slice(session_token.as_bytes())
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(session_token.as_bytes())
         .expect("HMAC-SHA-256 accepts any key length");
     mac.update(strata_frame);
     let tag = mac.finalize().into_bytes();
@@ -44,7 +44,7 @@ pub fn verify_udp_datagram<'a>(packet: &'a [u8], session_token: &str) -> Option<
     let split = packet.len() - UDP_HMAC_TAG_LEN;
     let (frame_bytes, tag) = packet.split_at(split);
 
-    let mut mac = HmacSha256::new_from_slice(session_token.as_bytes()).ok()?;
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(session_token.as_bytes()).ok()?;
     mac.update(frame_bytes);
     mac.verify_slice(tag).ok()?;
     Some(frame_bytes)
