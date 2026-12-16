@@ -1,0 +1,53 @@
+name: Build Strata Linux Binary & Android APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-linux-rust:
+    name: Build Rust/Linux Dual-Link Binary (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack strata-native-dual-link.zip
+        run: unzip -oq strata-native-dual-link.zip -d unpacked
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust unit tests
+        working-directory: unpacked/rust-linux
+        run: cargo test --locked || cargo test
+      - name: Compile release Linux binary
+        working-directory: unpacked/rust-linux
+        run: cargo build --release
+      - name: Upload Linux binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-native-linux-x86_64
+          path: unpacked/rust-linux/target/release/strata-native
+
+  build-android-apk:
+    name: Build Android Dual-Radio + VpnService APK (API 35)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack strata-native-dual-link.zip
+        run: unzip -oq strata-native-dual-link.zip -d unpacked
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK 35 & Build Tools
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Assemble debug APK
+        working-directory: unpacked/android
+        run: gradle assembleDebug
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-duallink-android-apk
+          path: unpacked/android/app/build/outputs/apk/debug/app-debug.apk
