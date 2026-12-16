@@ -1,0 +1,67 @@
+# Envoy Reverse Proxy — Post-Quantum Hybrid TLS 1.3 (X25519MLKEM768) for Strata Concentrator
+# Terminates hybrid classical + NIST FIPS 203 TLS 1.3 and proxies HTTP/2 + WebSockets to server.ts:3000
+
+static_resources:
+  listeners:
+    - name: strata_pq_tls_ingress
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 443
+      filter_chains:
+        - transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              common_tls_context:
+                tls_params:
+                  tls_minimum_protocol_version: TLSv1_3
+                  tls_maximum_protocol_version: TLSv1_3
+                  # Prioritize Post-Quantum Hybrid KEM (NIST FIPS 203) with NIST P-384 / P-256 fallback
+                  ecdh_curves:
+                    - X25519MLKEM768
+                    - P-384
+                    - P-256
+                tls_certificates:
+                  - certificate_chain:
+                      filename: /etc/strata/tls/fullchain.pem
+                    private_key:
+                      filename: /etc/strata/tls/privkey.pem
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: strata_https
+                use_remote_address: true
+                upgrade_configs:
+                  - upgrade_type: websocket
+                route_config:
+                  name: strata_routes
+                  virtual_hosts:
+                    - name: strata_host
+                      domains: ["*"]
+                      routes:
+                        - match:
+                            prefix: "/"
+                          route:
+                            cluster: strata_concentrator
+                            timeout: 0s
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+  clusters:
+    - name: strata_concentrator
+      connect_timeout: 5s
+      type: STRICT_DNS
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: strata_concentrator
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 127.0.0.1
+                      port_value: 3000

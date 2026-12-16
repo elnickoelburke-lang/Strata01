@@ -17,6 +17,7 @@ mod bonding;
 mod crypto;
 mod fec;
 mod p384;
+mod pq_hybrid;
 mod semantlink;
 mod tun_router;
 mod wire;

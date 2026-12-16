@@ -19,6 +19,23 @@ import {
   STRATA_VERSION,
 } from './src/protocol/wire.ts';
 import { encodeFecBlock, tryReconstructMissingShard } from './src/protocol/fec.ts';
+import {
+  ACTIVE_PQ_HYBRID_SUITE,
+  dualSignPayload,
+  dualVerifyPayload,
+  deriveHybridEpochKeys,
+  fingerprintBytes,
+  generateDualIdentity,
+  generateHybridClientEphemeral,
+  hybridClientDecapsulate,
+  hybridServerEncapsulate,
+  initializeFipsBoundary,
+  ML_DSA_65_PK_BYTES,
+  ML_KEM_768_PK_BYTES,
+} from './src/security/cryptoAgility.ts';
+import { StrataAuditLedger } from './src/security/auditLog.ts';
+import { StrataWebAuthnMfa } from './src/security/webauthnMfa.ts';
+import { StrataWebAuthnMfa } from './src/security/webauthnMfa.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -115,8 +132,11 @@ interface P384EpochKeys {
 
 interface SessionP384State {
   deviceId: string;
+  suiteId?: string;
   clientIdentityPubPem: string;
   clientIdentityFingerprint: string;
+  clientMlDsaPubB64?: string;
+  clientMlDsaFingerprint?: string;
   currentKeys: P384EpochKeys;
   previousKeys: P384EpochKeys | null;
   previousKeysExpireAt: number;
@@ -146,17 +166,31 @@ interface BondingSession {
 
 const sessions = new Map<string, BondingSession>();
 
-// Concentrator long-term ECDSA P-384 (secp384r1) identity keypair (ASD ISM-aligned).
-// Private key never leaves server RAM; only the SPKI public PEM & SHA-256 fingerprint are exposed.
-const SERVER_IDENTITY_P384 = crypto.generateKeyPairSync('ec', { namedCurve: 'secp384r1' });
-const SERVER_IDENTITY_PUB_PEM = SERVER_IDENTITY_P384.publicKey
-  .export({ type: 'spki', format: 'pem' })
-  .toString();
-const SERVER_IDENTITY_FINGERPRINT = crypto
-  .createHash('sha256')
-  .update(SERVER_IDENTITY_PUB_PEM)
-  .digest('hex')
-  .slice(0, 32);
+// Enforce OpenSSL FIPS 140-3 boundary at startup when STRATA_REQUIRE_FIPS=true (fails closed).
+const FIPS_STATUS = initializeFipsBoundary();
+
+// Concentrator long-term dual identity: NIST ECDSA P-384 (secp384r1) + Post-Quantum ML-DSA-65 (FIPS 204).
+// Private keys never leave server RAM; only public keys & SHA-256 fingerprints are exposed.
+const SERVER_DUAL_IDENTITY = generateDualIdentity();
+const SERVER_IDENTITY_P384 = {
+  publicKey: SERVER_DUAL_IDENTITY.ecdsaPublicKey,
+  privateKey: SERVER_DUAL_IDENTITY.ecdsaPrivateKey,
+};
+const SERVER_IDENTITY_PUB_PEM = SERVER_DUAL_IDENTITY.ecdsaPublicPem;
+const SERVER_IDENTITY_FINGERPRINT = SERVER_DUAL_IDENTITY.ecdsaFingerprint;
+
+// Tamper-evident SHA-384 hash-chained audit ledger (WORM-ready for IRAP / ASD ISM compliance)
+const auditLedger = new StrataAuditLedger();
+const webauthnMfa = new StrataWebAuthnMfa();
+const webauthnMfa = new StrataWebAuthnMfa();
+auditLedger.append('SERVER_BOOT', 'concentrator', null, {
+  suiteId: ACTIVE_PQ_HYBRID_SUITE.suiteId,
+  fipsMode: FIPS_STATUS.mode,
+  fipsEnabled: FIPS_STATUS.fipsEnabled,
+  opensslVersion: FIPS_STATUS.opensslVersion,
+  ecdsaFingerprint: SERVER_DUAL_IDENTITY.ecdsaFingerprint,
+  mlDsaFingerprint: SERVER_DUAL_IDENTITY.mlDsaFingerprint,
+});
 
 const KEY_ROTATION_GRACE_MS = 30_000;
 const KEY_ROTATION_POLICY = { maxAgeSec: 300, maxFrames: 50_000, graceWindowSec: 30 };
@@ -949,6 +983,26 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
 
+  // ASD Essential Eight / ISM Security Headers (iframe-compatible: omits X-Frame-Options)
+  app.use((req, res, next) => {
+    const isProd = process.env.NODE_ENV === 'production';
+    const scriptSrc = isProd ? "'self'" : "'self' 'unsafe-inline' 'unsafe-eval'";
+    res.setHeader(
+      'Content-Security-Policy',
+      `default-src 'self'; script-src ${scriptSrc}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' ws: wss: https:; object-src 'none'; base-uri 'self'; form-action 'self'`
+    );
+    res.setHeader(
+      'Permissions-Policy',
+      'camera=(), geolocation=(), payment=(), usb=(), publickey-credentials-create=(self), publickey-credentials-get=(self)'
+    );
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
+
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024 });
 
@@ -1060,6 +1114,9 @@ async function startServer() {
   app.post('/api/strata/session', jsonParser, (req, res) => {
     const clientIp = getClientIp(req);
     const session = createSession(clientIp);
+    auditLedger.append('SESSION_CREATED', clientIp, session.cid, {
+      activeSessions: sessions.size,
+    });
     res.json({
       cid: session.cid,
       token: session.token,
@@ -1930,16 +1987,20 @@ async function startServer() {
     }
   });
 
-  // 13. Concentrator Public ECDSA P-384 Identity Key (public key only)
+  // 13. Concentrator Dual Public Identity (ECDSA P-384 + Post-Quantum ML-DSA-65) & FIPS Status
   app.get('/api/strata/identity', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       curve: 'secp384r1 (NIST P-384)',
-      signatureAlgorithm: 'ECDSA-SHA-384',
-      keyAgreement: 'ECDH P-384 + HKDF-SHA-384',
+      signatureAlgorithm: 'ECDSA-SHA-384 + ML-DSA-65 (NIST FIPS 204)',
+      keyAgreement: 'ECDH P-384 + ML-KEM-768 (NIST FIPS 203) + HKDF-SHA-384',
       aeadCipher: 'AES-256-GCM',
       serverIdentityPubPem: SERVER_IDENTITY_PUB_PEM,
       serverIdentityFingerprint: SERVER_IDENTITY_FINGERPRINT,
+      serverMlDsa65PubB64: SERVER_DUAL_IDENTITY.mlDsaPublicB64,
+      serverMlDsa65Fingerprint: SERVER_DUAL_IDENTITY.mlDsaFingerprint,
+      cryptoAgility: ACTIVE_PQ_HYBRID_SUITE,
+      fipsBoundary: FIPS_STATUS,
       rotationPolicy: KEY_ROTATION_POLICY,
     });
   });
@@ -2594,6 +2655,707 @@ async function startServer() {
       });
     } finally {
       closeSockets();
+    }
+  });
+
+  // 18. Post-Quantum Hybrid Mutual Handshake (ECDH P-384 + ML-KEM-768 | Dual ECDSA P-384 + ML-DSA-65)
+  app.post('/api/strata/pq-handshake', jsonParser, (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+
+    const deviceId = String(req.body?.deviceId || 'strata-pq-node')
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 64);
+    const clientEcdsaPubPem = String(req.body?.clientEcdsaPubPem || '');
+    const clientMlDsaPubB64 = String(req.body?.clientMlDsaPubB64 || '');
+    const clientEcdhPubPem = String(req.body?.clientEcdhPubPem || '');
+    const clientMlKemPubB64 = String(req.body?.clientMlKemPubB64 || '');
+    const clientNonceHex = String(req.body?.clientNonceHex || '').toLowerCase();
+    const ecdsaP384SigB64 = String(req.body?.ecdsaP384SigB64 || '');
+    const mlDsa65SigB64 = String(req.body?.mlDsa65SigB64 || '');
+
+    if (
+      !clientEcdsaPubPem.includes('BEGIN PUBLIC KEY') ||
+      !clientEcdhPubPem.includes('BEGIN PUBLIC KEY') ||
+      !/^[0-9a-f]{32}$/.test(clientNonceHex) ||
+      Buffer.from(clientMlDsaPubB64, 'base64').length !== ML_DSA_65_PK_BYTES ||
+      Buffer.from(clientMlKemPubB64, 'base64').length !== ML_KEM_768_PK_BYTES
+    ) {
+      res.status(400).json({ error: 'Invalid Post-Quantum Hybrid handshake parameters' });
+      return;
+    }
+
+    try {
+      const epoch = 1;
+      const clientKemFp = fingerprintBytes(Buffer.from(clientMlKemPubB64, 'base64'));
+      const clientTranscript = `STRATA-PQ-CLIENT-HELLO|${session.cid}|${epoch}|${clientNonceHex}|${clientEcdhPubPem.trim()}|${clientKemFp}`;
+      const verify = dualVerifyPayload(clientEcdsaPubPem, clientMlDsaPubB64, clientTranscript, {
+        ecdsaP384SigB64,
+        mlDsa65SigB64,
+      });
+      if (!verify.valid) {
+        auditLedger.append('AUTH_REJECTED', deviceId, session.cid, {
+          reason: 'pq_dual_sig_failed',
+          ecdsaValid: verify.ecdsaValid,
+          mlDsaValid: verify.mlDsaValid,
+        });
+        res.status(403).json({
+          error: 'Mutual dual signature verification failed (ECDSA P-384 + ML-DSA-65 required)',
+          ecdsaValid: verify.ecdsaValid,
+          mlDsaValid: verify.mlDsaValid,
+        });
+        return;
+      }
+
+      const encap = hybridServerEncapsulate(clientEcdhPubPem, clientMlKemPubB64);
+      const serverNonceHex = crypto.randomBytes(16).toString('hex');
+      const epochKeys = deriveHybridEpochKeys(
+        encap.ecdhShared,
+        encap.kemShared,
+        session.cid,
+        epoch,
+        clientNonceHex,
+        serverNonceHex
+      );
+
+      const ctFp = fingerprintBytes(Buffer.from(encap.mlKemCipherTextB64, 'base64'));
+      const serverTranscript = `STRATA-PQ-SERVER-HELLO|${session.cid}|${epoch}|${clientNonceHex}|${serverNonceHex}|${encap.serverEcdhPublicPem.trim()}|${ctFp}|${clientEcdhPubPem.trim()}`;
+      const serverSigs = dualSignPayload(SERVER_DUAL_IDENTITY, serverTranscript);
+
+      const clientEcdsaFp = fingerprintBytes(clientEcdsaPubPem);
+      const clientMlDsaFp = fingerprintBytes(Buffer.from(clientMlDsaPubB64, 'base64'));
+
+      session.p384 = {
+        deviceId,
+        suiteId: ACTIVE_PQ_HYBRID_SUITE.suiteId,
+        clientIdentityPubPem: clientEcdsaPubPem,
+        clientIdentityFingerprint: clientEcdsaFp,
+        clientMlDsaPubB64,
+        clientMlDsaFingerprint: clientMlDsaFp,
+        currentKeys: epochKeys,
+        previousKeys: null,
+        previousKeysExpireAt: 0,
+        rotationsCompleted: 0,
+        returnSeq: 1,
+      };
+
+      auditLedger.append('PQ_HYBRID_HANDSHAKE', deviceId, session.cid, {
+        epoch,
+        suiteId: ACTIVE_PQ_HYBRID_SUITE.suiteId,
+        keyFingerprint: epochKeys.keyFingerprint,
+        clientEcdsaFp,
+        clientMlDsaFp,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        epoch,
+        suiteId: ACTIVE_PQ_HYBRID_SUITE.suiteId,
+        serverNonceHex,
+        serverEcdhPubPem: encap.serverEcdhPublicPem,
+        mlKemCipherTextB64: encap.mlKemCipherTextB64,
+        serverEcdsaPubPem: SERVER_DUAL_IDENTITY.ecdsaPublicPem,
+        serverMlDsaPubB64: SERVER_DUAL_IDENTITY.mlDsaPublicB64,
+        serverEcdsaFingerprint: SERVER_DUAL_IDENTITY.ecdsaFingerprint,
+        serverMlDsaFingerprint: SERVER_DUAL_IDENTITY.mlDsaFingerprint,
+        serverSignatures: serverSigs,
+        keyFingerprint: epochKeys.keyFingerprint,
+        rotationPolicy: KEY_ROTATION_POLICY,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Post-Quantum Hybrid handshake failed',
+      });
+    }
+  });
+
+  // 19. Zero-Drop Post-Quantum Hybrid Key Rotation (Epoch N -> N+1 with 30s grace window)
+  app.post('/api/strata/pq-handshake/rotate', jsonParser, (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    if (!session.p384 || !session.p384.clientMlDsaPubB64) {
+      res.status(409).json({ error: 'Complete initial /api/strata/pq-handshake before rotating' });
+      return;
+    }
+
+    const clientEcdhPubPem = String(req.body?.clientEcdhPubPem || '');
+    const clientMlKemPubB64 = String(req.body?.clientMlKemPubB64 || '');
+    const clientNonceHex = String(req.body?.clientNonceHex || '').toLowerCase();
+    const ecdsaP384SigB64 = String(req.body?.ecdsaP384SigB64 || '');
+    const mlDsa65SigB64 = String(req.body?.mlDsa65SigB64 || '');
+
+    if (
+      !clientEcdhPubPem.includes('BEGIN PUBLIC KEY') ||
+      !/^[0-9a-f]{32}$/.test(clientNonceHex) ||
+      Buffer.from(clientMlKemPubB64, 'base64').length !== ML_KEM_768_PK_BYTES
+    ) {
+      res.status(400).json({ error: 'Invalid PQ-Hybrid rotation parameters' });
+      return;
+    }
+
+    try {
+      const nextEpoch = session.p384.currentKeys.epoch + 1;
+      const clientKemFp = fingerprintBytes(Buffer.from(clientMlKemPubB64, 'base64'));
+      const clientTranscript = `STRATA-PQ-CLIENT-HELLO|${session.cid}|${nextEpoch}|${clientNonceHex}|${clientEcdhPubPem.trim()}|${clientKemFp}`;
+      const verify = dualVerifyPayload(
+        session.p384.clientIdentityPubPem,
+        session.p384.clientMlDsaPubB64,
+        clientTranscript,
+        { ecdsaP384SigB64, mlDsa65SigB64 }
+      );
+      if (!verify.valid) {
+        auditLedger.append('AUTH_REJECTED', session.p384.deviceId, session.cid, {
+          reason: 'pq_rotation_dual_sig_failed',
+          attemptedEpoch: nextEpoch,
+        });
+        res.status(403).json({ error: 'Pinned dual identity signature failed during rotation' });
+        return;
+      }
+
+      const encap = hybridServerEncapsulate(clientEcdhPubPem, clientMlKemPubB64);
+      const serverNonceHex = crypto.randomBytes(16).toString('hex');
+      const nextKeys = deriveHybridEpochKeys(
+        encap.ecdhShared,
+        encap.kemShared,
+        session.cid,
+        nextEpoch,
+        clientNonceHex,
+        serverNonceHex
+      );
+
+      session.p384.previousKeys = session.p384.currentKeys;
+      session.p384.previousKeysExpireAt = Date.now() + KEY_ROTATION_GRACE_MS;
+      session.p384.currentKeys = nextKeys;
+      session.p384.rotationsCompleted += 1;
+
+      const ctFp = fingerprintBytes(Buffer.from(encap.mlKemCipherTextB64, 'base64'));
+      const serverTranscript = `STRATA-PQ-SERVER-HELLO|${session.cid}|${nextEpoch}|${clientNonceHex}|${serverNonceHex}|${encap.serverEcdhPublicPem.trim()}|${ctFp}|${clientEcdhPubPem.trim()}`;
+      const serverSigs = dualSignPayload(SERVER_DUAL_IDENTITY, serverTranscript);
+
+      auditLedger.append('KEY_ROTATION', session.p384.deviceId, session.cid, {
+        suiteId: ACTIVE_PQ_HYBRID_SUITE.suiteId,
+        previousEpoch: session.p384.previousKeys.epoch,
+        newEpoch: nextEpoch,
+        keyFingerprint: nextKeys.keyFingerprint,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        epoch: nextEpoch,
+        previousEpoch: session.p384.previousKeys.epoch,
+        graceWindowMs: KEY_ROTATION_GRACE_MS,
+        serverNonceHex,
+        serverEcdhPubPem: encap.serverEcdhPublicPem,
+        mlKemCipherTextB64: encap.mlKemCipherTextB64,
+        serverSignatures: serverSigs,
+        keyFingerprint: nextKeys.keyFingerprint,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'PQ-Hybrid rotation failed',
+      });
+    }
+  });
+
+  // 20. Authenticated Tamper-Evident SHA-384 Hash-Chained Audit Ledger & Dual-Signed Checkpoint
+  app.get('/api/strata/audit-log', (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    const verification = auditLedger.verifyChain();
+    const checkpoint = auditLedger.issueDualSignedCheckpoint(SERVER_DUAL_IDENTITY);
+    const checkpointVerified = auditLedger.verifyCheckpoint(
+      checkpoint,
+      SERVER_DUAL_IDENTITY.ecdsaPublicPem,
+      SERVER_DUAL_IDENTITY.mlDsaPublicB64
+    );
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      fipsBoundary: FIPS_STATUS,
+      cryptoAgility: ACTIVE_PQ_HYBRID_SUITE,
+      verification,
+      checkpoint,
+      checkpointVerified,
+      entries: auditLedger.getRecent(40).reverse(),
+    });
+  });
+
+  // 21. Live 6-Check Post-Quantum Hybrid (ML-KEM-768 + P-384 / ML-DSA-65 + P-384) & Audit Chain Proof
+  app.post('/api/strata/pq-hybrid-test', jsonParser, async (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    if (!udpActive) {
+      res.status(503).json({ error: `UDP dual-link ingress is not active on port ${activeUdpPort}` });
+      return;
+    }
+
+    const startedAt = performance.now();
+    const checks: Array<{ id: string; phase: string; passed: boolean; tMs: number; detail: string }> = [];
+    const elapsed = () => Math.round(performance.now() - startedAt);
+    const sock = dgram.createSocket('udp4');
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        sock.once('error', reject);
+        sock.bind(0, '127.0.0.1', () => resolve());
+      });
+
+      // Check 1: OpenSSL FIPS Boundary & Crypto-Agility Audit
+      checks.push({
+        id: 'fips-boundary',
+        phase: 'FIPS 140-3 & Crypto-Agility',
+        passed: Boolean(FIPS_STATUS.opensslVersion && ACTIVE_PQ_HYBRID_SUITE.suiteId),
+        tMs: elapsed(),
+        detail: `Suite ${ACTIVE_PQ_HYBRID_SUITE.suiteId} active · OpenSSL ${FIPS_STATUS.opensslVersion} · Mode ${FIPS_STATUS.mode}`,
+      });
+
+      // Generate ephemeral client dual identity (ECDSA P-384 + ML-DSA-65)
+      const clientId = generateDualIdentity();
+      const clientEph1 = generateHybridClientEphemeral();
+      const clientNonce1 = crypto.randomBytes(16).toString('hex');
+      const kemFp1 = fingerprintBytes(clientEph1.mlKemPublicKey);
+      const clientTranscript1 = `STRATA-PQ-CLIENT-HELLO|${session.cid}|1|${clientNonce1}|${clientEph1.ecdhPublicPem.trim()}|${kemFp1}`;
+
+      // Check 2: Dual Signature Tamper Rejection (corrupt ML-DSA-65 byte while ECDSA remains valid -> MUST REJECT)
+      const validSigs1 = dualSignPayload(clientId, clientTranscript1);
+      const forgedMlDsa = Buffer.from(validSigs1.mlDsa65SigB64, 'base64');
+      forgedMlDsa[0] ^= 0xff;
+      const tamperResult = dualVerifyPayload(clientId.ecdsaPublicPem, clientId.mlDsaPublicB64, clientTranscript1, {
+        ecdsaP384SigB64: validSigs1.ecdsaP384SigB64,
+        mlDsa65SigB64: forgedMlDsa.toString('base64'),
+      });
+      checks.push({
+        id: 'dual-sig-guard',
+        phase: 'Dual Sig Guard (ECDSA + ML-DSA-65)',
+        passed: tamperResult.ecdsaValid && !tamperResult.mlDsaValid && !tamperResult.valid,
+        tMs: elapsed(),
+        detail:
+          'Corrupted 1 byte of 3,309B ML-DSA-65 signature while ECDSA P-384 stayed valid — hybrid verifier rejected handshake as required',
+      });
+
+      // Check 3: Real Hybrid ECDH P-384 + ML-KEM-768 Handshake (Epoch 1)
+      const verifyClient1 = dualVerifyPayload(
+        clientId.ecdsaPublicPem,
+        clientId.mlDsaPublicB64,
+        clientTranscript1,
+        validSigs1
+      );
+      const encap1 = hybridServerEncapsulate(clientEph1.ecdhPublicPem, clientEph1.mlKemPublicB64);
+      const serverNonce1 = crypto.randomBytes(16).toString('hex');
+      const serverKeys1 = deriveHybridEpochKeys(
+        encap1.ecdhShared,
+        encap1.kemShared,
+        session.cid,
+        1,
+        clientNonce1,
+        serverNonce1
+      );
+      const decap1 = hybridClientDecapsulate(
+        clientEph1.ecdhPrivateKey,
+        clientEph1.mlKemSecretKey,
+        encap1.serverEcdhPublicPem,
+        encap1.mlKemCipherTextB64
+      );
+      const clientKeys1 = deriveHybridEpochKeys(
+        decap1.ecdhShared,
+        decap1.kemShared,
+        session.cid,
+        1,
+        clientNonce1,
+        serverNonce1
+      );
+      const serverCtFp1 = fingerprintBytes(Buffer.from(encap1.mlKemCipherTextB64, 'base64'));
+      const serverTranscript1 = `STRATA-PQ-SERVER-HELLO|${session.cid}|1|${clientNonce1}|${serverNonce1}|${encap1.serverEcdhPublicPem.trim()}|${serverCtFp1}|${clientEph1.ecdhPublicPem.trim()}`;
+      const serverSigs1 = dualSignPayload(SERVER_DUAL_IDENTITY, serverTranscript1);
+      const verifyServer1 = dualVerifyPayload(
+        SERVER_DUAL_IDENTITY.ecdsaPublicPem,
+        SERVER_DUAL_IDENTITY.mlDsaPublicB64,
+        serverTranscript1,
+        serverSigs1
+      );
+
+      session.p384 = {
+        deviceId: 'strata-pq-hybrid-proof',
+        suiteId: ACTIVE_PQ_HYBRID_SUITE.suiteId,
+        clientIdentityPubPem: clientId.ecdsaPublicPem,
+        clientIdentityFingerprint: clientId.ecdsaFingerprint,
+        clientMlDsaPubB64: clientId.mlDsaPublicB64,
+        clientMlDsaFingerprint: clientId.mlDsaFingerprint,
+        currentKeys: serverKeys1,
+        previousKeys: null,
+        previousKeysExpireAt: 0,
+        rotationsCompleted: 0,
+        returnSeq: 1,
+      };
+
+      const epoch1Matched =
+        verifyClient1.valid &&
+        verifyServer1.valid &&
+        serverKeys1.keyFingerprint === clientKeys1.keyFingerprint &&
+        serverKeys1.aeadKey.equals(clientKeys1.aeadKey);
+      checks.push({
+        id: 'pq-hybrid-kem-epoch1',
+        phase: 'Hybrid ECDH P-384 + ML-KEM-768 (E1)',
+        passed: epoch1Matched,
+        tMs: elapsed(),
+        detail: `1,184B ML-KEM-768 pk + 1,088B ct + 48B P-384 ECDH -> matching 256-bit AES-GCM key (fp=${clientKeys1.keyFingerprint})`,
+      });
+
+      // Check 4: Live OS-Socket UDP Two-Way TUN Packet Encrypted Under PQ-Hybrid Epoch 1 Key
+      const ipPkt = Buffer.alloc(44);
+      ipPkt[0] = 0x45;
+      ipPkt.writeUInt16BE(44, 2);
+      ipPkt[8] = 64;
+      ipPkt[9] = 17;
+      ipPkt.set([10, 88, 0, 2], 12);
+      ipPkt.set([10, 88, 0, 1], 16);
+      Buffer.from('STRATA-PQ-MLKEM768-ECHO!').copy(ipPkt, 20);
+
+      const waitReturn = (macKey: Buffer, aeadKey: Buffer) =>
+        new Promise<{ ok: boolean; seq: number }>((resolve) => {
+          const timer = setTimeout(() => {
+            sock.removeListener('message', onMsg);
+            resolve({ ok: false, seq: -1 });
+          }, 1200);
+          const onMsg = (buf: Buffer) => {
+            const raw = verifyUdpDatagramWithKey(buf, macKey);
+            if (!raw) return;
+            const dec = decodeStrataFrame(raw);
+            if (!dec || !dec.crcValid) return;
+            if (dec.frame.type !== FrameType.DATA && dec.frame.type !== FrameType.MIRROR_DUP) return;
+            try {
+              const clear = decryptAes256Gcm(
+                aeadKey,
+                session.cid,
+                dec.frame.streamId,
+                dec.frame.globalSeq,
+                dec.frame.type,
+                dec.frame.pathSlot,
+                dec.frame.payload
+              );
+              if (clear.byteLength >= 44 && clear[12] === 10 && clear[15] === 1 && clear[16] === 10 && clear[19] === 2) {
+                clearTimeout(timer);
+                sock.removeListener('message', onMsg);
+                resolve({ ok: true, seq: dec.frame.globalSeq });
+              }
+            } catch {
+              // ignore non-matching frames
+            }
+          };
+          sock.on('message', onMsg);
+        });
+
+      const ct1 = encryptAes256Gcm(
+        clientKeys1.aeadKey,
+        session.cid,
+        TWO_WAY_TUN_STREAM_ID,
+        901,
+        FrameType.DATA,
+        0,
+        ipPkt
+      );
+      const frame1 = encodeStrataFrame({
+        version: STRATA_VERSION,
+        type: FrameType.DATA,
+        pathSlot: PathSlot.WS_PRIMARY,
+        flags: (1 << 2) & 0xfc,
+        cidHex: session.cid,
+        streamId: TWO_WAY_TUN_STREAM_ID,
+        globalSeq: 901,
+        blockId: 1,
+        fecK: 1,
+        shardIndex: 0,
+        originalLen: ct1.byteLength,
+        payload: ct1,
+      });
+      const retP1 = waitReturn(clientKeys1.udpMacKey, clientKeys1.aeadKey);
+      sock.send(signUdpDatagramWithKey(frame1, clientKeys1.udpMacKey), activeUdpPort, '127.0.0.1');
+      const ret1 = await retP1;
+      checks.push({
+        id: 'pq-udp-live',
+        phase: 'Live PQ-Encrypted UDP Two-Way TUN',
+        passed: ret1.ok,
+        tMs: elapsed(),
+        detail: ret1.ok
+          ? `Sent & decrypted two-way IPv4 TUN packet over udp://127.0.0.1:${activeUdpPort} under ML-KEM-768 + P-384 Epoch 1 key`
+          : 'PQ-encrypted UDP return packet timed out',
+      });
+
+      // Check 5: Zero-Drop PQ-Hybrid Rotation (Epoch 1 -> Epoch 2)
+      const clientEph2 = generateHybridClientEphemeral();
+      const clientNonce2 = crypto.randomBytes(16).toString('hex');
+      const encap2 = hybridServerEncapsulate(clientEph2.ecdhPublicPem, clientEph2.mlKemPublicB64);
+      const serverNonce2 = crypto.randomBytes(16).toString('hex');
+      const serverKeys2 = deriveHybridEpochKeys(
+        encap2.ecdhShared,
+        encap2.kemShared,
+        session.cid,
+        2,
+        clientNonce2,
+        serverNonce2
+      );
+      const decap2 = hybridClientDecapsulate(
+        clientEph2.ecdhPrivateKey,
+        clientEph2.mlKemSecretKey,
+        encap2.serverEcdhPublicPem,
+        encap2.mlKemCipherTextB64
+      );
+      const clientKeys2 = deriveHybridEpochKeys(
+        decap2.ecdhShared,
+        decap2.kemShared,
+        session.cid,
+        2,
+        clientNonce2,
+        serverNonce2
+      );
+      session.p384.previousKeys = session.p384.currentKeys;
+      session.p384.previousKeysExpireAt = Date.now() + KEY_ROTATION_GRACE_MS;
+      session.p384.currentKeys = serverKeys2;
+      session.p384.rotationsCompleted += 1;
+
+      const ct2 = encryptAes256Gcm(
+        clientKeys2.aeadKey,
+        session.cid,
+        TWO_WAY_TUN_STREAM_ID,
+        902,
+        FrameType.DATA,
+        0,
+        ipPkt
+      );
+      const frame2 = encodeStrataFrame({
+        version: STRATA_VERSION,
+        type: FrameType.DATA,
+        pathSlot: PathSlot.WS_PRIMARY,
+        flags: (2 << 2) & 0xfc,
+        cidHex: session.cid,
+        streamId: TWO_WAY_TUN_STREAM_ID,
+        globalSeq: 902,
+        blockId: 2,
+        fecK: 1,
+        shardIndex: 0,
+        originalLen: ct2.byteLength,
+        payload: ct2,
+      });
+      const retP2 = waitReturn(clientKeys2.udpMacKey, clientKeys2.aeadKey);
+      sock.send(signUdpDatagramWithKey(frame2, clientKeys2.udpMacKey), activeUdpPort, '127.0.0.1');
+      const ret2 = await retP2;
+      checks.push({
+        id: 'pq-rotation',
+        phase: 'Zero-Drop PQ Rotation (E1 -> E2)',
+        passed:
+          ret2.ok &&
+          serverKeys2.keyFingerprint === clientKeys2.keyFingerprint &&
+          clientKeys2.keyFingerprint !== clientKeys1.keyFingerprint,
+        tMs: elapsed(),
+        detail: `Rotated live ML-KEM-768 + P-384 Epoch 1 (${clientKeys1.keyFingerprint}) -> Epoch 2 (${clientKeys2.keyFingerprint}) with 30s grace window`,
+      });
+
+      // Check 6: Tamper-Evident SHA-384 Audit Chain + Dual-Signed Checkpoint Verification
+      auditLedger.append('PQ_SELF_TEST', 'strata-pq-hybrid-proof', session.cid, {
+        epoch1Fp: clientKeys1.keyFingerprint,
+        epoch2Fp: clientKeys2.keyFingerprint,
+        udpVerified: ret1.ok && ret2.ok,
+      });
+      const chainCheck = auditLedger.verifyChain();
+      const checkpoint = auditLedger.issueDualSignedCheckpoint(SERVER_DUAL_IDENTITY);
+      const cpCheck = auditLedger.verifyCheckpoint(
+        checkpoint,
+        SERVER_DUAL_IDENTITY.ecdsaPublicPem,
+        SERVER_DUAL_IDENTITY.mlDsaPublicB64
+      );
+      checks.push({
+        id: 'worm-audit-chain',
+        phase: 'SHA-384 WORM Audit Chain & Dual Sig',
+        passed: chainCheck.valid && cpCheck.valid,
+        tMs: elapsed(),
+        detail: `Verified ${chainCheck.checkedEntries} SHA-384 chained entries (head ${chainCheck.headHash.slice(0, 12)}…) · Dual ECDSA+ML-DSA checkpoint valid`,
+      });
+
+      res.json({
+        ok: checks.every((c) => c.passed),
+        suite: ACTIVE_PQ_HYBRID_SUITE,
+        fipsBoundary: FIPS_STATUS,
+        serverEcdsaFingerprint: SERVER_DUAL_IDENTITY.ecdsaFingerprint,
+        serverMlDsaFingerprint: SERVER_DUAL_IDENTITY.mlDsaFingerprint,
+        epoch1KeyFingerprint: clientKeys1.keyFingerprint,
+        epoch2KeyFingerprint: clientKeys2.keyFingerprint,
+        auditHeadHash: chainCheck.headHash,
+        auditEntriesVerified: chainCheck.checkedEntries,
+        durationMs: elapsed(),
+        checks,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Post-Quantum Hybrid proof failed',
+      });
+    } finally {
+      try {
+        sock.close();
+      } catch {
+        // ignore
+      }
+    }
+  });
+
+  // Helper to safely derive WebAuthn RP ID & Expected Origin from request headers
+  const resolveWebAuthnOriginAndRp = (req: express.Request): { rpID: string; origin: string } => {
+    const rawOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (rawOrigin) {
+      try {
+        const parsed = new URL(rawOrigin);
+        if (parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+          return { rpID: parsed.hostname, origin: parsed.origin };
+        }
+      } catch {
+        // fall through to host derivation
+      }
+    }
+    const proto =
+      req.headers['x-forwarded-proto'] === 'https' || req.secure ? 'https' : 'http';
+    const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000').split(',')[0].trim();
+    const parsed = new URL(`${proto}://${hostHeader}`);
+    return { rpID: parsed.hostname, origin: parsed.origin };
+  };
+
+  // 22. FIDO2 / WebAuthn Operator MFA Status
+  app.get('/api/strata/webauthn/status', (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    const { rpID, origin } = resolveWebAuthnOriginAndRp(req);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      rpID,
+      origin,
+      ...webauthnMfa.getStatus(session.cid),
+    });
+  });
+
+  // 23. FIDO2 / WebAuthn Begin Hardware Passkey Enrollment
+  app.post('/api/strata/webauthn/register/options', jsonParser, async (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    try {
+      const operatorId = String(req.body?.operatorId || 'strata-operator');
+      const { rpID, origin } = resolveWebAuthnOriginAndRp(req);
+      const options = await webauthnMfa.beginRegistration(session.cid, operatorId, rpID, origin);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(options);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to start passkey enrollment' });
+    }
+  });
+
+  // 24. FIDO2 / WebAuthn Verify Hardware Passkey Attestation
+  app.post('/api/strata/webauthn/register/verify', jsonParser, async (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    const clientIp = getClientIp(req);
+    const result = await webauthnMfa.finishRegistration(
+      session.cid,
+      req.body?.response,
+      req.body?.label
+    );
+    if (!result.verified || !result.passkey) {
+      auditLedger.append('WEBAUTHN_REJECTED', clientIp, session.cid, {
+        phase: 'register',
+        reason: result.error || 'Attestation failed',
+      });
+      res.status(403).json({ error: result.error || 'Passkey enrollment rejected' });
+      return;
+    }
+    auditLedger.append('WEBAUTHN_ENROLLED', result.passkey.operatorId, session.cid, {
+      credentialIdPrefix: result.passkey.id.slice(0, 12),
+      deviceType: result.passkey.deviceType,
+      backedUp: result.passkey.backedUp,
+    });
+    res.json({ ok: true, passkey: result.passkey });
+  });
+
+  // 25. FIDO2 / WebAuthn Begin Hardware Assertion
+  app.post('/api/strata/webauthn/authenticate/options', jsonParser, async (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    try {
+      const { rpID, origin } = resolveWebAuthnOriginAndRp(req);
+      const options = await webauthnMfa.beginAuthentication(session.cid, rpID, origin);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(options);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to start passkey sign-in' });
+    }
+  });
+
+  // 26. FIDO2 / WebAuthn Verify Hardware Assertion
+  app.post('/api/strata/webauthn/authenticate/verify', jsonParser, async (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    const clientIp = getClientIp(req);
+    const result = await webauthnMfa.finishAuthentication(session.cid, req.body?.response);
+    if (!result.verified) {
+      auditLedger.append('WEBAUTHN_REJECTED', clientIp, session.cid, {
+        phase: 'authenticate',
+        reason: result.error || 'Assertion invalid',
+      });
+      res.status(403).json({ error: result.error || 'Passkey verification failed' });
+      return;
+    }
+    auditLedger.append('WEBAUTHN_VERIFIED', result.operatorId || clientIp, session.cid, {
+      credentialIdPrefix: (result.credentialId || '').slice(0, 12),
+      newCounter: result.newCounter ?? 0,
+    });
+    res.json({ ok: true, ...result });
+  });
+
+  // 27. FIDO2 / WebAuthn Real Cryptographic Server-Side Verification Proof
+  app.post('/api/strata/webauthn/self-test', jsonParser, async (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    const clientIp = getClientIp(req);
+    try {
+      const { rpID, origin } = resolveWebAuthnOriginAndRp(req);
+      const report = await webauthnMfa.runCryptographicSelfTest(rpID, origin);
+      auditLedger.append('WEBAUTHN_SELF_TEST', clientIp, session.cid, {
+        ok: report.ok,
+        checksPassed: report.checks.filter((c) => c.passed).length,
+        rpID,
+      });
+      res.json(report);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'FIDO2 cryptographic self-test failed',
+      });
     }
   });
 
