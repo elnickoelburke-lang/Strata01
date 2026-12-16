@@ -56,7 +56,7 @@ impl EpochKeyRing {
     pub fn generate(device_id: impl Into<String>) -> Result<Self, String> {
         let signing_key = SigningKey::random(&mut OsRng);
         let verify_key = VerifyingKey::from(&signing_key);
-        let pub_pem = verify_key
+        let pub_pem = PublicKey::from(&verify_key)
             .to_public_key_pem(LineEnding::LF)
             .map_err(|e| format!("SPKI PEM export failed: {e}"))?;
         Ok(Self {
@@ -216,7 +216,7 @@ pub async fn perform_p384_handshake_or_rotate(
     };
 
     let client_eph_secret = EphemeralSecret::random(&mut OsRng);
-    let client_eph_pub = PublicKey::from(&client_eph_secret);
+    let client_eph_pub = client_eph_secret.public_key();
     let client_eph_pem = client_eph_pub
         .to_public_key_pem(LineEnding::LF)
         .map_err(|e| format!("Ephemeral PEM export failed: {e}"))?;
@@ -286,8 +286,9 @@ pub async fn perform_p384_handshake_or_rotate(
             .server_identity_pub_pem
             .as_deref()
             .ok_or_else(|| "Server omitted identity PEM on initial handshake".to_string())?;
-        let vk = VerifyingKey::from_public_key_pem(pem)
+        let pk = PublicKey::from_public_key_pem(pem)
             .map_err(|e| format!("Invalid server ECDSA P-384 PEM: {e}"))?;
+        let vk = VerifyingKey::from(&pk);
         ring.server_identity_key = Some(vk);
         vk
     };
@@ -302,7 +303,7 @@ pub async fn perform_p384_handshake_or_rotate(
     let server_sig_bytes = B64
         .decode(&parsed.server_signature_b64)
         .map_err(|e| format!("Invalid server signature base64: {e}"))?;
-    let server_sig = DerSignature::try_from(server_sig_bytes.as_slice())
+    let server_sig = DerSignature::from_bytes(server_sig_bytes.as_slice())
         .map_err(|e| format!("Invalid DER ECDSA signature: {e}"))?;
     server_id_key
         .verify(server_transcript.as_bytes(), &server_sig)
