@@ -186,33 +186,19 @@ interface WebAuthnSelfTestResult {
   checks: TwoWayP384Check[];
 }
 
-interface WebAuthnPasskeySummary {
-  id: string;
-  operatorId: string;
-  label: string;
-  counter: number;
-  deviceType: string;
-  backedUp: boolean;
-  createdAtIso: string;
-  lastVerifiedAtIso: string | null;
-}
-
-interface WebAuthnStatusResponse {
-  rpID: string;
-  origin: string;
-  mfaVerifiedForSession: boolean;
-  enrolledCount: number;
-  fipsApprovedAlgorithms: string[];
-  clientKeyStoragePolicy: string;
-  passkeys: WebAuthnPasskeySummary[];
-}
-
-interface WebAuthnSelfTestResult {
-  ok: boolean;
-  rpID: string;
-  origin: string;
+interface RsFecCheck {
+  name: string;
+  passed: boolean;
+  detail: string;
   durationMs: number;
-  checks: TwoWayP384Check[];
+}
+
+interface RsFecResult {
+  ok: boolean;
+  field: string;
+  rustParityModule: string;
+  totalMs: number;
+  checks: RsFecCheck[];
 }
 
 const SCENARIOS: Array<{ id: FailoverScenario; label: string; summary: string }> = [
@@ -320,22 +306,6 @@ function bufferToB64Url(buf: ArrayBuffer | ArrayBufferLike): string {
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-function b64UrlToUint8Array(b64url: string): Uint8Array {
-  const pad = '='.repeat((4 - (b64url.length % 4)) % 4);
-  const b64 = (b64url + pad).replace(/-/g, '+').replace(/_/g, '/');
-  const raw = atob(b64);
-  const out = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
-  return out;
-}
-
-function bufferToB64Url(buf: ArrayBuffer | ArrayBufferLike): string {
-  const bytes = new Uint8Array(buf);
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
 async function copyTextSafely(text: string): Promise<boolean> {
   try {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -386,6 +356,10 @@ export const NativeKitView: React.FC<NativeKitViewProps> = ({ snapshot }) => {
   const [mfaNotice, setMfaNotice] = useState<string | null>(null);
   const [mfaError, setMfaError] = useState<string | null>(null);
   const [fidoSelfTest, setFidoSelfTest] = useState<WebAuthnSelfTestResult | null>(null);
+
+  const [runningRsFec, setRunningRsFec] = useState(false);
+  const [rsFecResult, setRsFecResult] = useState<RsFecResult | null>(null);
+  const [rsFecError, setRsFecError] = useState<string | null>(null);
 
   const [nativePayload, setNativePayload] = useState<NativeFilesResponse | null>(null);
   const [loadingFiles, setLoadingFiles] = useState(false);
@@ -563,158 +537,24 @@ export const NativeKitView: React.FC<NativeKitViewProps> = ({ snapshot }) => {
     }
   };
 
-  const handleEnrollPasskey = async () => {
-    if (!snapshot.cid || !snapshot.token || mfaBusy) return;
-    if (typeof window === 'undefined' || !window.PublicKeyCredential || !navigator.credentials) {
-      setMfaError('This browser does not expose WebAuthn hardware credentials. Open the Shared App URL in Chrome/Safari to enroll your fingerprint or YubiKey.');
-      return;
-    }
-    setMfaBusy('enroll');
-    setMfaError(null);
-    setMfaNotice(null);
+  const handleRunRsFecTest = async () => {
+    if (!snapshot.cid || !snapshot.token || runningRsFec) return;
+    setRunningRsFec(true);
+    setRsFecError(null);
     try {
-      const optRes = await fetch('/api/strata/webauthn/register/options', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ operatorId: 'strata-operator' }),
-      });
-      const opts = await optRes.json();
-      if (!optRes.ok) throw new Error(opts.error || `Enrollment init failed (HTTP ${optRes.status})`);
-
-      const publicKey: PublicKeyCredentialCreationOptions = {
-        ...opts,
-        challenge: b64UrlToUint8Array(opts.challenge),
-        user: {
-          ...opts.user,
-          id: b64UrlToUint8Array(opts.user.id),
-        },
-        excludeCredentials: (opts.excludeCredentials || []).map((c: { id: string; type: PublicKeyCredentialType; transports?: AuthenticatorTransport[] }) => ({
-          ...c,
-          id: b64UrlToUint8Array(c.id),
-        })),
-      };
-
-      const cred = (await navigator.credentials.create({ publicKey })) as PublicKeyCredential | null;
-      if (!cred) throw new Error('Passkey prompt cancelled.');
-
-      const att = cred.response as AuthenticatorAttestationResponse;
-      const payload = {
-        id: cred.id,
-        rawId: bufferToB64Url(cred.rawId),
-        type: cred.type,
-        clientExtensionResults: cred.getClientExtensionResults(),
-        response: {
-          clientDataJSON: bufferToB64Url(att.clientDataJSON),
-          attestationObject: bufferToB64Url(att.attestationObject),
-          transports: typeof att.getTransports === 'function' ? att.getTransports() : undefined,
-        },
-      };
-
-      const verifyRes = await fetch('/api/strata/webauthn/register/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ response: payload, label: 'Device Hardware Passkey' }),
-      });
-      const verified = await verifyRes.json();
-      if (!verifyRes.ok) throw new Error(verified.error || `Passkey verify failed (HTTP ${verifyRes.status})`);
-
-      setMfaNotice(`Hardware passkey enrolled & verified (ID ${String(verified.passkey?.id || '').slice(0, 12)}…).`);
-      void loadMfaStatus();
-      void handleLoadAuditLog();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Passkey enrollment failed.';
-      setMfaError(
-        msg.includes('publickey-credentials') || msg.includes('NotAllowedError')
-          ? `${msg} (Tip: embedded preview iframes block OS biometric prompts — open the Shared App URL directly in Chrome on your phone to enroll your real fingerprint/YubiKey, or use Run FIDO2 Proof here.)`
-          : msg
-      );
-    } finally {
-      setMfaBusy(null);
-    }
-  };
-
-  const handleVerifyPasskey = async () => {
-    if (!snapshot.cid || !snapshot.token || mfaBusy) return;
-    setMfaBusy('verify');
-    setMfaError(null);
-    setMfaNotice(null);
-    try {
-      const optRes = await fetch('/api/strata/webauthn/authenticate/options', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({}),
-      });
-      const opts = await optRes.json();
-      if (!optRes.ok) throw new Error(opts.error || `Assertion init failed (HTTP ${optRes.status})`);
-
-      const publicKey: PublicKeyCredentialRequestOptions = {
-        ...opts,
-        challenge: b64UrlToUint8Array(opts.challenge),
-        allowCredentials: (opts.allowCredentials || []).map((c: { id: string; type: PublicKeyCredentialType; transports?: AuthenticatorTransport[] }) => ({
-          ...c,
-          id: b64UrlToUint8Array(c.id),
-        })),
-      };
-
-      const cred = (await navigator.credentials.get({ publicKey })) as PublicKeyCredential | null;
-      if (!cred) throw new Error('Passkey verification cancelled.');
-
-      const assertResp = cred.response as AuthenticatorAssertionResponse;
-      const payload = {
-        id: cred.id,
-        rawId: bufferToB64Url(cred.rawId),
-        type: cred.type,
-        clientExtensionResults: cred.getClientExtensionResults(),
-        response: {
-          authenticatorData: bufferToB64Url(assertResp.authenticatorData),
-          clientDataJSON: bufferToB64Url(assertResp.clientDataJSON),
-          signature: bufferToB64Url(assertResp.signature),
-          userHandle: assertResp.userHandle ? bufferToB64Url(assertResp.userHandle) : undefined,
-        },
-      };
-
-      const verifyRes = await fetch('/api/strata/webauthn/authenticate/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ response: payload }),
-      });
-      const verified = await verifyRes.json();
-      if (!verifyRes.ok) throw new Error(verified.error || `Assertion failed (HTTP ${verifyRes.status})`);
-
-      setMfaNotice(`Hardware FIDO2 sign-in verified (counter=${verified.newCounter ?? 0}).`);
-      void loadMfaStatus();
-      void handleLoadAuditLog();
-    } catch (err) {
-      setMfaError(err instanceof Error ? err.message : 'Passkey verification failed.');
-    } finally {
-      setMfaBusy(null);
-    }
-  };
-
-  const handleJumpToSydneyDeploy = () => {
-    setCategoryFilter('docs');
-    setSelectedPath('deploy-au/deploy-gcp-sydney.sh');
-  };
-
-  const handleRunFidoSelfTest = async () => {
-    if (!snapshot.cid || !snapshot.token || mfaBusy) return;
-    setMfaBusy('selftest');
-    setMfaError(null);
-    setMfaNotice(null);
-    try {
-      const res = await fetch('/api/strata/webauthn/self-test', {
+      const res = await fetch('/api/strata/rs-fec-test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({}),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || `FIDO2 proof failed (HTTP ${res.status})`);
-      setFidoSelfTest(data as WebAuthnSelfTestResult);
+      if (!res.ok) throw new Error(data.error || `RS-FEC proof failed (HTTP ${res.status})`);
+      setRsFecResult(data as RsFecResult);
       void handleLoadAuditLog();
     } catch (err) {
-      setMfaError(err instanceof Error ? err.message : 'FIDO2 self-test failed.');
+      setRsFecError(err instanceof Error ? err.message : 'Reed-Solomon FEC self-test failed.');
     } finally {
-      setMfaBusy(null);
+      setRunningRsFec(false);
     }
   };
 
@@ -1137,110 +977,53 @@ export const NativeKitView: React.FC<NativeKitViewProps> = ({ snapshot }) => {
         )}
       </section>
 
-      {/* Section 0B: Phishing-Resistant FIDO2 Passkey MFA & Sydney Sovereign Cloud Deploy Pack */}
+      {/* Section 0B: FIDO2 / WebAuthn Hardware Passkey MFA (Essential Eight ML3) */}
       <section className="space-y-4">
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div className="space-y-1">
             <h2 className="text-lg font-display font-semibold text-slate-100">
-              FIDO2 / WebAuthn Passkey MFA &amp; Sydney Cloud Deploy Pack
+              FIDO2 / WebAuthn Operator Passkey MFA (Essential Eight ML3)
             </h2>
             <p className="text-xs text-slate-400 max-w-3xl leading-relaxed">
-              Essential Eight ML3 phishing-resistant hardware MFA (<code className="font-mono text-cyan-300">ES384 / ES256 / RS256</code>,
-              zero keys in <code className="font-mono text-cyan-300">localStorage</code>) paired with ready-to-run{' '}
-              <code className="font-mono text-cyan-300">australia-southeast1</code> FIPS container, Envoy hybrid TLS 1.3
-              (<code className="font-mono text-cyan-300">X25519MLKEM768</code>), and Cloud KMS HSM + WORM bucket provisioning.
+              Phishing-resistant hardware passkey enrollment and assertion verification bound to origin{' '}
+              <code className="font-mono text-cyan-300">{mfaStatus?.rpID || 'current host'}</code>. Private
+              keys never leave the OS secure enclave or YubiKey; only public COSE keys and sign counters are
+              checked server-side.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={handleJumpToSydneyDeploy}
-              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-medium bg-[#0E1522] border border-slate-700 text-slate-100 rounded hover:border-cyan-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Server className="w-3.5 h-3.5" />
-              Inspect Sydney Deploy Pack
-            </button>
-
-            <button
-              type="button"
               onClick={() => void handleEnrollPasskey()}
               disabled={mfaBusy !== null || snapshot.status !== 'connected'}
-              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-medium bg-[#0E1522] border border-slate-700 text-slate-100 rounded hover:border-emerald-400 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium bg-[#0E1522] border border-slate-700 text-slate-100 rounded hover:border-cyan-400 disabled:opacity-50 cursor-pointer"
             >
-              <Fingerprint className="w-3.5 h-3.5" />
-              {mfaBusy === 'enroll' ? 'Touch Authenticator...' : 'Enroll Passkey'}
+              <Fingerprint className="w-3.5 h-3.5 text-cyan-400" />
+              {mfaBusy === 'enroll' ? 'Enrolling...' : 'Enroll Passkey'}
             </button>
-
-            {(mfaStatus?.enrolledCount ?? 0) > 0 && (
-              <button
-                type="button"
-                onClick={() => void handleVerifyPasskey()}
-                disabled={mfaBusy !== null || snapshot.status !== 'connected'}
-                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-medium bg-[#0E1522] border border-emerald-500/50 text-emerald-300 rounded hover:border-emerald-400 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <ShieldCheck className="w-3.5 h-3.5" />
-                {mfaBusy === 'verify' ? 'Verifying...' : 'Verify Passkey'}
-              </button>
-            )}
-
+            <button
+              type="button"
+              onClick={() => void handleVerifyPasskey()}
+              disabled={
+                mfaBusy !== null ||
+                snapshot.status !== 'connected' ||
+                (mfaStatus?.enrolledCount ?? 0) === 0
+              }
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium bg-[#0E1522] border border-slate-700 text-slate-100 rounded hover:border-emerald-400 disabled:opacity-50 cursor-pointer"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+              {mfaBusy === 'verify' ? 'Verifying...' : 'Verify Passkey'}
+            </button>
             <button
               type="button"
               onClick={() => void handleRunFidoSelfTest()}
               disabled={mfaBusy !== null || snapshot.status !== 'connected'}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold bg-cyan-500 text-slate-950 rounded hover:bg-cyan-400 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-cyan-500 text-slate-950 rounded hover:bg-cyan-400 disabled:opacity-50 cursor-pointer"
             >
-              <Fingerprint className="w-3.5 h-3.5" />
-              {mfaBusy === 'selftest' ? 'Verifying FIDO2...' : 'Run FIDO2 Proof'}
+              <Lock className="w-3.5 h-3.5" />
+              {mfaBusy === 'selftest' ? 'Running FIDO2 Proof...' : 'Run FIDO2 Proof'}
             </button>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-2 lg:grid-cols-4 bg-[#0B1019] border border-slate-800 rounded-md divide-y lg:divide-y-0 lg:divide-x divide-slate-800">
-          <div className="p-4">
-            <div className="text-xs text-slate-400">Operator FIDO2 MFA</div>
-            <div
-              className={`mt-1 text-base font-mono font-semibold ${
-                mfaStatus?.mfaVerifiedForSession ? 'text-emerald-400' : 'text-slate-200'
-              }`}
-            >
-              {mfaStatus?.mfaVerifiedForSession
-                ? 'HARDWARE VERIFIED'
-                : `${mfaStatus?.enrolledCount ?? 0} Passkeys Enrolled`}
-            </div>
-            <div className="mt-1 text-xs font-mono text-slate-500 truncate">
-              RP {mfaStatus?.rpID ?? '--'} · UV Required
-            </div>
-          </div>
-
-          <div className="p-4">
-            <div className="text-xs text-slate-400">Client Key Isolation</div>
-            <div className="mt-1 text-base font-mono font-semibold text-emerald-400">
-              RAM-Only · 0 Persisted
-            </div>
-            <div className="mt-1 text-xs font-mono text-slate-500 truncate">
-              No localStorage / IndexedDB secrets
-            </div>
-          </div>
-
-          <div className="p-4">
-            <div className="text-xs text-slate-400">Sovereign Region Pack</div>
-            <div className="mt-1 text-base font-mono font-semibold text-cyan-300">
-              australia-southeast1
-            </div>
-            <div className="mt-1 text-xs font-mono text-slate-500 truncate">
-              Sydney Primary · Melbourne DR
-            </div>
-          </div>
-
-          <div className="p-4">
-            <div className="text-xs text-slate-400">Edge PQ-TLS + HSM</div>
-            <div className="mt-1 text-base font-mono font-semibold text-amber-300">
-              X25519MLKEM768
-            </div>
-            <div className="mt-1 text-xs font-mono text-slate-500 truncate">
-              Envoy TLS 1.3 · Cloud KMS L3 HSM
-            </div>
           </div>
         </div>
 
@@ -1249,7 +1032,6 @@ export const NativeKitView: React.FC<NativeKitViewProps> = ({ snapshot }) => {
             {mfaNotice}
           </div>
         )}
-
         {mfaError && (
           <div className="p-3 rounded bg-rose-950/40 border border-rose-500/50 text-xs text-rose-200">
             {mfaError}
@@ -1258,18 +1040,12 @@ export const NativeKitView: React.FC<NativeKitViewProps> = ({ snapshot }) => {
 
         {fidoSelfTest && (
           <div className="bg-[#090D14] border border-slate-800 rounded-md overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
-              <span className="text-xs font-medium text-slate-200">
-                Verified FIDO2 / WebAuthn Cryptographic &amp; Anti-Phishing Checks
+            <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between text-xs">
+              <span className="font-medium text-slate-200">
+                FIDO2 Server Verifier Proof ({fidoSelfTest.ok ? 'PASS' : 'FAIL'})
               </span>
-              <span
-                className={`text-xs font-mono font-semibold tabular-nums ${
-                  fidoSelfTest.ok ? 'text-emerald-400' : 'text-rose-400'
-                }`}
-              >
-                {fidoSelfTest.ok
-                  ? `PASS · ${fidoSelfTest.checks.filter((c) => c.passed).length}/${fidoSelfTest.checks.length} · ${fidoSelfTest.durationMs} ms`
-                  : 'FAIL'}
+              <span className="font-mono text-slate-500 tabular-nums">
+                RP {fidoSelfTest.rpID} · {fidoSelfTest.durationMs} ms
               </span>
             </div>
             <div className="divide-y divide-slate-800/60">
@@ -1278,9 +1054,6 @@ export const NativeKitView: React.FC<NativeKitViewProps> = ({ snapshot }) => {
                   key={c.id}
                   className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-baseline gap-1 sm:gap-4 text-xs"
                 >
-                  <span className="font-mono text-slate-500 tabular-nums shrink-0 w-16">
-                    +{c.tMs} ms
-                  </span>
                   <span
                     className={`font-mono font-semibold shrink-0 w-14 ${
                       c.passed ? 'text-emerald-400' : 'text-rose-400'
@@ -1297,149 +1070,62 @@ export const NativeKitView: React.FC<NativeKitViewProps> = ({ snapshot }) => {
         )}
       </section>
 
-      {/* Section 0B: Phishing-Resistant FIDO2 Passkey MFA & Sydney Sovereign Cloud Deploy Pack */}
+      {/* Section 0C: Multi-Erasure Reed-Solomon GF(2^8) FEC Proof (TypeScript + Rust Parity) */}
       <section className="space-y-4">
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div className="space-y-1">
             <h2 className="text-lg font-display font-semibold text-slate-100">
-              FIDO2 / WebAuthn Passkey MFA &amp; Sydney Cloud Deploy Pack
+              Multi-Erasure Reed-Solomon GF(2^8) FEC (TypeScript + Rust Parity)
             </h2>
             <p className="text-xs text-slate-400 max-w-3xl leading-relaxed">
-              Essential Eight ML3 phishing-resistant hardware MFA (<code className="font-mono text-cyan-300">ES384 / ES256 / RS256</code>,
-              zero keys in <code className="font-mono text-cyan-300">localStorage</code>) paired with ready-to-run{' '}
-              <code className="font-mono text-cyan-300">australia-southeast1</code> FIPS container, Envoy hybrid TLS 1.3
-              (<code className="font-mono text-cyan-300">X25519MLKEM768</code>), and Cloud KMS HSM + WORM bucket provisioning.
+              Systematic Cauchy Reed-Solomon over <code className="font-mono text-cyan-300">GF(2^8)</code>{' '}
+              (primitive polynomial <code className="font-mono text-cyan-300">0x11d</code>). Unlike single-loss
+              XOR parity, RS(k, m) reconstructs up to <code className="font-mono text-emerald-400">m</code>{' '}
+              simultaneously lost shards in a single burst across both the web concentrator and native Rust
+              agent (<code className="font-mono text-slate-300">native/rust-linux/src/reed_solomon.rs</code>).
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleJumpToSydneyDeploy}
-              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-medium bg-[#0E1522] border border-slate-700 text-slate-100 rounded hover:border-cyan-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Server className="w-3.5 h-3.5" />
-              Inspect Sydney Deploy Pack
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleEnrollPasskey()}
-              disabled={mfaBusy !== null || snapshot.status !== 'connected'}
-              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-medium bg-[#0E1522] border border-slate-700 text-slate-100 rounded hover:border-emerald-400 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Fingerprint className="w-3.5 h-3.5" />
-              {mfaBusy === 'enroll' ? 'Touch Authenticator...' : 'Enroll Passkey'}
-            </button>
-
-            {(mfaStatus?.enrolledCount ?? 0) > 0 && (
-              <button
-                type="button"
-                onClick={() => void handleVerifyPasskey()}
-                disabled={mfaBusy !== null || snapshot.status !== 'connected'}
-                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-medium bg-[#0E1522] border border-emerald-500/50 text-emerald-300 rounded hover:border-emerald-400 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <ShieldCheck className="w-3.5 h-3.5" />
-                {mfaBusy === 'verify' ? 'Verifying...' : 'Verify Passkey'}
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => void handleRunFidoSelfTest()}
-              disabled={mfaBusy !== null || snapshot.status !== 'connected'}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold bg-cyan-500 text-slate-950 rounded hover:bg-cyan-400 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Fingerprint className="w-3.5 h-3.5" />
-              {mfaBusy === 'selftest' ? 'Verifying FIDO2...' : 'Run FIDO2 Proof'}
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => void handleRunRsFecTest()}
+            disabled={runningRsFec || snapshot.status !== 'connected'}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold bg-emerald-400 text-slate-950 rounded hover:bg-emerald-300 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Play className="w-3.5 h-3.5" />
+            {runningRsFec ? 'Running RS-FEC Proof...' : 'Run RS-FEC Multi-Erasure Proof'}
+          </button>
         </div>
 
-        <div className="grid grid-cols-2 lg:grid-cols-4 bg-[#0B1019] border border-slate-800 rounded-md divide-y lg:divide-y-0 lg:divide-x divide-slate-800">
-          <div className="p-4">
-            <div className="text-xs text-slate-400">Operator FIDO2 MFA</div>
-            <div
-              className={`mt-1 text-base font-mono font-semibold ${
-                mfaStatus?.mfaVerifiedForSession ? 'text-emerald-400' : 'text-slate-200'
-              }`}
-            >
-              {mfaStatus?.mfaVerifiedForSession
-                ? 'HARDWARE VERIFIED'
-                : `${mfaStatus?.enrolledCount ?? 0} Passkeys Enrolled`}
-            </div>
-            <div className="mt-1 text-xs font-mono text-slate-500 truncate">
-              RP {mfaStatus?.rpID ?? '--'} · UV Required
-            </div>
-          </div>
-
-          <div className="p-4">
-            <div className="text-xs text-slate-400">Client Key Isolation</div>
-            <div className="mt-1 text-base font-mono font-semibold text-emerald-400">
-              RAM-Only · 0 Persisted
-            </div>
-            <div className="mt-1 text-xs font-mono text-slate-500 truncate">
-              No localStorage / IndexedDB secrets
-            </div>
-          </div>
-
-          <div className="p-4">
-            <div className="text-xs text-slate-400">Sovereign Region Pack</div>
-            <div className="mt-1 text-base font-mono font-semibold text-cyan-300">
-              australia-southeast1
-            </div>
-            <div className="mt-1 text-xs font-mono text-slate-500 truncate">
-              Sydney Primary · Melbourne DR
-            </div>
-          </div>
-
-          <div className="p-4">
-            <div className="text-xs text-slate-400">Edge PQ-TLS + HSM</div>
-            <div className="mt-1 text-base font-mono font-semibold text-amber-300">
-              X25519MLKEM768
-            </div>
-            <div className="mt-1 text-xs font-mono text-slate-500 truncate">
-              Envoy TLS 1.3 · Cloud KMS L3 HSM
-            </div>
-          </div>
-        </div>
-
-        {mfaNotice && (
-          <div className="p-3 rounded bg-emerald-950/40 border border-emerald-500/40 text-xs text-emerald-200">
-            {mfaNotice}
-          </div>
-        )}
-
-        {mfaError && (
+        {rsFecError && (
           <div className="p-3 rounded bg-rose-950/40 border border-rose-500/50 text-xs text-rose-200">
-            {mfaError}
+            {rsFecError}
           </div>
         )}
 
-        {fidoSelfTest && (
+        {rsFecResult ? (
           <div className="bg-[#090D14] border border-slate-800 rounded-md overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
-              <span className="text-xs font-medium text-slate-200">
-                Verified FIDO2 / WebAuthn Cryptographic &amp; Anti-Phishing Checks
+            <div className="px-4 py-3 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+              <span className="font-medium text-slate-200">
+                Systematic Cauchy Reed-Solomon Proof ·{' '}
+                <span className={rsFecResult.ok ? 'text-emerald-400 font-mono' : 'text-rose-400 font-mono'}>
+                  {rsFecResult.ok
+                    ? `PASS ${rsFecResult.checks.filter((c) => c.passed).length}/${rsFecResult.checks.length}`
+                    : 'FAIL'}
+                </span>
               </span>
-              <span
-                className={`text-xs font-mono font-semibold tabular-nums ${
-                  fidoSelfTest.ok ? 'text-emerald-400' : 'text-rose-400'
-                }`}
-              >
-                {fidoSelfTest.ok
-                  ? `PASS · ${fidoSelfTest.checks.filter((c) => c.passed).length}/${fidoSelfTest.checks.length} · ${fidoSelfTest.durationMs} ms`
-                  : 'FAIL'}
+              <span className="font-mono text-slate-500 tabular-nums">
+                {rsFecResult.field} · {rsFecResult.totalMs} ms
               </span>
             </div>
             <div className="divide-y divide-slate-800/60">
-              {fidoSelfTest.checks.map((c) => (
+              {rsFecResult.checks.map((c) => (
                 <div
-                  key={c.id}
+                  key={c.name}
                   className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-baseline gap-1 sm:gap-4 text-xs"
                 >
                   <span className="font-mono text-slate-500 tabular-nums shrink-0 w-16">
-                    +{c.tMs} ms
+                    {c.durationMs} ms
                   </span>
                   <span
                     className={`font-mono font-semibold shrink-0 w-14 ${
@@ -1448,11 +1134,18 @@ export const NativeKitView: React.FC<NativeKitViewProps> = ({ snapshot }) => {
                   >
                     {c.passed ? 'PASS' : 'FAIL'}
                   </span>
-                  <span className="font-medium text-slate-100 shrink-0 w-56">{c.phase}</span>
+                  <span className="font-medium text-slate-100 shrink-0 w-60">{c.name}</span>
                   <span className="text-slate-300 leading-relaxed">{c.detail}</span>
                 </div>
               ))}
             </div>
+          </div>
+        ) : (
+          <div className="p-5 bg-[#090D14] border border-slate-800 rounded-md text-xs text-slate-400">
+            Click <span className="text-slate-200 font-medium">Run RS-FEC Multi-Erasure Proof</span> to
+            verify simultaneous 2-shard loss recovery (<span className="font-mono">RS(4, 2)</span>), 3-shard
+            burst loss recovery (<span className="font-mono">RS(6, 3)</span>), and below-threshold corruption
+            rejection over live server memory.
           </div>
         )}
       </section>

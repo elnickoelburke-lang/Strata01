@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run Rust unit tests (STRA v1, XOR-FEC, AES-256-GCM)
+      - name: Run Rust unit tests (STRA v1, XOR-FEC, PQ-Hybrid, AES-256-GCM)
         working-directory: native/rust-linux
         run: cargo test --locked || cargo test
       - name: Compile release Linux binary
@@ -25,7 +25,7 @@ jobs:
           path: native/rust-linux/target/release/strata-native
 
   build-android-apk:
-    name: Build Android Dual-Radio + VpnService APK (API 35)
+    name: Build Android Dual-Radio + VpnService APK & Signed Release (API 35)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -41,11 +41,46 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Assemble debug APK
+      - name: Assemble debug APK (for instant phone sideloading)
         working-directory: native/android
         run: gradle assembleDebug
-      - name: Upload Android APK artifact
+      - name: Upload Debug Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: strata-duallink-android-apk
           path: native/android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Check if Release Signing secrets are configured
+        id: release_check
+        env:
+          HAS_KEYSTORE: ${{ secrets.STRATA_KEYSTORE_BASE64 != '' && secrets.STRATA_KEYSTORE_PASSWORD != '' && secrets.STRATA_KEY_ALIAS != '' && secrets.STRATA_KEY_PASSWORD != '' }}
+        run: |
+          echo "enabled=${HAS_KEYSTORE}" >> "$GITHUB_OUTPUT"
+
+      - name: Decode Release Keystore & Build Signed APK + Play Store AAB
+        if: steps.release_check.outputs.enabled == 'true'
+        working-directory: native/android
+        env:
+          STRATA_KEYSTORE_BASE64: ${{ secrets.STRATA_KEYSTORE_BASE64 }}
+          STRATA_KEYSTORE_PASSWORD: ${{ secrets.STRATA_KEYSTORE_PASSWORD }}
+          STRATA_KEY_ALIAS: ${{ secrets.STRATA_KEY_ALIAS }}
+          STRATA_KEY_PASSWORD: ${{ secrets.STRATA_KEY_PASSWORD }}
+        run: |
+          KEYSTORE_FILE="$(mktemp /tmp/strata-release-XXXXXX.jks)"
+          trap 'rm -f "$KEYSTORE_FILE"' EXIT
+          printf '%s' "$STRATA_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+          STRATA_KEYSTORE_PATH="$KEYSTORE_FILE" gradle assembleRelease bundleRelease
+
+      - name: Upload Release-Signed APK (Enterprise MDM / Direct Distribution)
+        if: steps.release_check.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-duallink-android-release-apk
+          path: native/android/app/build/outputs/apk/release/app-release.apk
+
+      - name: Upload Release-Signed AAB (Google Play Store)
+        if: steps.release_check.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-duallink-android-play-aab
+          path: native/android/app/build/outputs/bundle/release/app-release.aab

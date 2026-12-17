@@ -35,7 +35,14 @@ import {
 } from './src/security/cryptoAgility.ts';
 import { StrataAuditLedger } from './src/security/auditLog.ts';
 import { StrataWebAuthnMfa } from './src/security/webauthnMfa.ts';
-import { StrataWebAuthnMfa } from './src/security/webauthnMfa.ts';
+import { decodeReedSolomon, encodeReedSolomon } from './src/protocol/reedSolomon.ts';
+import { StrataDeviceKeyRegistry } from './src/security/deviceKeyAuth.ts';
+import {
+  createStripeCheckoutSession,
+  getStripeBillingConfig,
+  verifyStripeWebhookSignature,
+  type BillingPlanId,
+} from './src/security/stripeBilling.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -182,7 +189,7 @@ const SERVER_IDENTITY_FINGERPRINT = SERVER_DUAL_IDENTITY.ecdsaFingerprint;
 // Tamper-evident SHA-384 hash-chained audit ledger (WORM-ready for IRAP / ASD ISM compliance)
 const auditLedger = new StrataAuditLedger();
 const webauthnMfa = new StrataWebAuthnMfa();
-const webauthnMfa = new StrataWebAuthnMfa();
+const deviceKeyRegistry = new StrataDeviceKeyRegistry();
 auditLedger.append('SERVER_BOOT', 'concentrator', null, {
   suiteId: ACTIVE_PQ_HYBRID_SUITE.suiteId,
   fipsMode: FIPS_STATUS.mode,
@@ -989,7 +996,7 @@ async function startServer() {
     const scriptSrc = isProd ? "'self'" : "'self' 'unsafe-inline' 'unsafe-eval'";
     res.setHeader(
       'Content-Security-Policy',
-      `default-src 'self'; script-src ${scriptSrc}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' ws: wss: https:; object-src 'none'; base-uri 'self'; form-action 'self'`
+      `default-src 'self'; script-src ${scriptSrc} https://apis.google.com https://www.gstatic.com; frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://lh3.googleusercontent.com; connect-src 'self' ws: wss: https:; object-src 'none'; base-uri 'self'; form-action 'self'`
     );
     res.setHeader(
       'Permissions-Policy',
@@ -1113,15 +1120,43 @@ async function startServer() {
   // 1. Create a new live multi-path bonding session
   app.post('/api/strata/session', jsonParser, (req, res) => {
     const clientIp = getClientIp(req);
+    const presentedKey =
+      typeof req.headers['x-strata-device-key'] === 'string'
+        ? req.headers['x-strata-device-key'].trim()
+        : '';
+
+    let authenticatedDevice: { deviceName: string; platform: string; keyPrefix: string } | null = null;
+    if (deviceKeyRegistry.isEnforcementRequired() || presentedKey.length > 0) {
+      const check = deviceKeyRegistry.verifyPresentedSecret(presentedKey);
+      if (!check.valid || !check.entry) {
+        auditLedger.append('DEVICE_KEY_REJECTED', clientIp, null, {
+          reason: check.reason || 'Missing or invalid device key',
+          enforcementRequired: deviceKeyRegistry.isEnforcementRequired(),
+        });
+        res.status(403).json({
+          error: check.reason || 'Valid Strata device key required (X-Strata-Device-Key)',
+        });
+        return;
+      }
+      authenticatedDevice = {
+        deviceName: check.entry.deviceName,
+        platform: check.entry.platform,
+        keyPrefix: check.entry.keyPrefix,
+      };
+      auditLedger.append('DEVICE_KEY_VERIFIED', clientIp, null, authenticatedDevice);
+    }
+
     const session = createSession(clientIp);
     auditLedger.append('SESSION_CREATED', clientIp, session.cid, {
       activeSessions: sessions.size,
+      authenticatedDevice: authenticatedDevice?.keyPrefix ?? 'anonymous',
     });
     res.json({
       cid: session.cid,
       token: session.token,
       clientIp,
       serverTimeMs: Date.now(),
+      authenticatedDevice,
     });
   });
 
@@ -3357,6 +3392,357 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'FIDO2 cryptographic self-test failed',
       });
     }
+  });
+
+  // 28. Multi-Erasure Reed-Solomon GF(2^8) FEC Live Verification Proof
+  app.post('/api/strata/rs-fec-test', jsonParser, (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    const clientIp = getClientIp(req);
+    const startedAt = Date.now();
+    const checks: Array<{ name: string; passed: boolean; detail: string; durationMs: number }> = [];
+
+    try {
+      // Check 1: RS(4, 2) over 16 KB random data — simultaneously drop 2 data shards (#0 & #2)
+      const t1 = Date.now();
+      const payload1 = crypto.randomBytes(16_384);
+      const sha1 = crypto.createHash('sha256').update(payload1).digest('hex');
+      const block1 = encodeReedSolomon(payload1, 4, 2);
+      const rx1 = new Map<number, Uint8Array>();
+      for (let i = 0; i < block1.shards.length; i++) {
+        if (i !== 0 && i !== 2) rx1.set(i, block1.shards[i]);
+      }
+      const dec1 = decodeReedSolomon(block1.k, block1.m, block1.originalByteLength, rx1);
+      const decSha1 = crypto.createHash('sha256').update(dec1.payload).digest('hex');
+      const pass1 = decSha1 === sha1 && dec1.recoveredIndices.join(',') === '0,2';
+      checks.push({
+        name: 'RS(4, 2) Dual-Erasure Recovery',
+        passed: pass1,
+        detail: `16 KB split into 4 data + 2 Cauchy parity shards; dropped shards #0 & #2 simultaneously -> bit-exact SHA-256 ${decSha1.slice(0, 12)}...`,
+        durationMs: Date.now() - t1,
+      });
+
+      // Check 2: RS(6, 3) over 24 KB random data — simultaneously drop 3 shards (#1, #3, #5)
+      const t2 = Date.now();
+      const payload2 = crypto.randomBytes(24_576);
+      const sha2 = crypto.createHash('sha256').update(payload2).digest('hex');
+      const block2 = encodeReedSolomon(payload2, 6, 3);
+      const rx2 = new Map<number, Uint8Array>();
+      for (let i = 0; i < block2.shards.length; i++) {
+        if (i !== 1 && i !== 3 && i !== 5) rx2.set(i, block2.shards[i]);
+      }
+      const dec2 = decodeReedSolomon(block2.k, block2.m, block2.originalByteLength, rx2);
+      const decSha2 = crypto.createHash('sha256').update(dec2.payload).digest('hex');
+      const pass2 = decSha2 === sha2 && dec2.recoveredIndices.join(',') === '1,3,5';
+      checks.push({
+        name: 'RS(6, 3) Triple-Erasure Burst Recovery',
+        passed: pass2,
+        detail: `24 KB split into 6 data + 3 Cauchy parity shards; dropped 3 shards (#1, #3, #5) in one burst -> bit-exact SHA-256 ${decSha2.slice(0, 12)}...`,
+        durationMs: Date.now() - t2,
+      });
+
+      // Check 3: Insufficient-shard safety guard — drop 4 shards in RS(6, 3) and prove clean rejection
+      const t3 = Date.now();
+      const rx3 = new Map<number, Uint8Array>();
+      for (let i = 4; i < block2.shards.length; i++) {
+        rx3.set(i, block2.shards[i]);
+      }
+      let rejectedCleanly = false;
+      try {
+        decodeReedSolomon(block2.k, block2.m, block2.originalByteLength, rx3);
+      } catch {
+        rejectedCleanly = true;
+      }
+      checks.push({
+        name: 'Insufficient-Shard Corruption Guard',
+        passed: rejectedCleanly,
+        detail: 'Dropped 4 of 9 shards in RS(6, 3) (below MDS k=6 threshold) -> cleanly rejected instead of emitting corrupted bytes',
+        durationMs: Date.now() - t3,
+      });
+
+      const ok = checks.every((c) => c.passed);
+      auditLedger.append('RS_FEC_SELF_TEST', clientIp, session.cid, {
+        ok,
+        checksPassed: checks.filter((c) => c.passed).length,
+        totalMs: Date.now() - startedAt,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok,
+        field: 'GF(2^8) poly 0x11d (Systematic Cauchy)',
+        rustParityModule: 'native/rust-linux/src/reed_solomon.rs',
+        totalMs: Date.now() - startedAt,
+        checks,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Reed-Solomon FEC self-test failed',
+      });
+    }
+  });
+
+  // 29. Fleet Device-Key Registry Status
+  app.get('/api/strata/fleet/status', (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(deviceKeyRegistry.getSummary());
+  });
+
+  // 30. Sync Fleet Device-Key SHA-256 Digests to Concentrator (never sends raw secrets)
+  app.post('/api/strata/fleet/keys/sync', jsonParser, (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    const rawKeys = req.body?.keys;
+    if (!Array.isArray(rawKeys) || rawKeys.length > 50) {
+      res.status(400).json({ error: 'Expected keys array (max 50 entries)' });
+      return;
+    }
+
+    const clientIp = getClientIp(req);
+    let syncedCount = 0;
+    try {
+      for (const item of rawKeys) {
+        if (!item || typeof item !== 'object') continue;
+        const hash = typeof item.keyHashSha256 === 'string' ? item.keyHashSha256.trim().toLowerCase() : '';
+        if (!/^[0-9a-f]{64}$/.test(hash)) continue;
+        const platform =
+          item.platform === 'android' || item.platform === 'rust-linux' || item.platform === 'browser'
+            ? item.platform
+            : 'android';
+        const status = item.status === 'revoked' ? 'revoked' : 'active';
+        deviceKeyRegistry.syncKey({
+          keyHashSha256: hash,
+          keyPrefix: typeof item.keyPrefix === 'string' ? item.keyPrefix : 'sk_strata_live_',
+          deviceName: typeof item.deviceName === 'string' ? item.deviceName : 'Field Device',
+          platform,
+          accountId: typeof item.accountId === 'string' ? item.accountId : 'fleet',
+          status,
+        });
+        syncedCount++;
+      }
+
+      const summary = deviceKeyRegistry.getSummary();
+      auditLedger.append('DEVICE_KEY_SYNCED', clientIp, session.cid, {
+        syncedCount,
+        activeCount: summary.activeCount,
+        revokedCount: summary.revokedCount,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, syncedCount, ...summary });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to sync device keys',
+      });
+    }
+  });
+
+  // 31. Verify a Presented Device Key Against the Live Concentrator Guard (Constant-Time SHA-256)
+  app.post('/api/strata/fleet/verify-key', jsonParser, (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    const deviceKey = typeof req.body?.deviceKey === 'string' ? req.body.deviceKey : '';
+    const clientIp = getClientIp(req);
+    const result = deviceKeyRegistry.verifyPresentedSecret(deviceKey);
+
+    if (!result.valid || !result.entry) {
+      auditLedger.append('DEVICE_KEY_REJECTED', clientIp, session.cid, {
+        reason: result.reason || 'Key rejected',
+      });
+      res.status(403).json({
+        ok: false,
+        error: result.reason || 'Device key rejected by concentrator',
+      });
+      return;
+    }
+
+    auditLedger.append('DEVICE_KEY_VERIFIED', clientIp, session.cid, {
+      deviceName: result.entry.deviceName,
+      platform: result.entry.platform,
+      keyPrefix: result.entry.keyPrefix,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      entry: {
+        deviceName: result.entry.deviceName,
+        platform: result.entry.platform,
+        keyPrefix: result.entry.keyPrefix,
+        status: result.entry.status,
+      },
+    });
+  });
+
+  // 32. Commercial Stripe Billing Status & Tier Config (no secrets exposed)
+  app.get('/api/strata/billing/config', (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getStripeBillingConfig());
+  });
+
+  // 33. Create Real Stripe Subscription Checkout Session
+  app.post('/api/strata/billing/checkout-session', jsonParser, async (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    const rawPlan = String(req.body?.planId || '').trim().toLowerCase();
+    if (rawPlan !== 'starter' && rawPlan !== 'pro' && rawPlan !== 'enterprise') {
+      res.status(400).json({ error: 'planId must be starter, pro, or enterprise' });
+      return;
+    }
+    const accountId = String(req.body?.accountId || '').trim().slice(0, 128);
+    if (!accountId) {
+      res.status(400).json({ error: 'accountId is required' });
+      return;
+    }
+    const customerEmail =
+      typeof req.body?.customerEmail === 'string' ? req.body.customerEmail.trim().slice(0, 128) : undefined;
+
+    const cfg = getStripeBillingConfig();
+    if (!cfg.configured) {
+      res.status(503).json({
+        error: 'Stripe checkout is ready in code, but STRIPE_SECRET_KEY is not yet set in your production server environment.',
+        requiredEnvVars: cfg.requiredEnvVars,
+      });
+      return;
+    }
+
+    try {
+      const { origin } = resolveWebAuthnOriginAndRp(req);
+      const checkout = await createStripeCheckoutSession({
+        planId: rawPlan as BillingPlanId,
+        accountId,
+        customerEmail,
+        successUrl: `${origin}/?billing=success&plan=${rawPlan}`,
+        cancelUrl: `${origin}/?billing=cancelled`,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(checkout);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to create Stripe Checkout session',
+      });
+    }
+  });
+
+  // 34. Production Stripe Webhook Endpoint (Raw-Body Constant-Time HMAC-SHA-256)
+  const rawWebhookParser = express.raw({ type: 'application/json', limit: '128kb' });
+  app.post('/api/strata/billing/webhook', rawWebhookParser, (req, res) => {
+    const clientIp = getClientIp(req);
+    const sigHeader = typeof req.headers['stripe-signature'] === 'string' ? req.headers['stripe-signature'] : '';
+    const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+
+    const verification = verifyStripeWebhookSignature(rawBody, sigHeader);
+    if (!verification.valid) {
+      auditLedger.append('BILLING_WEBHOOK_REJECTED', clientIp, null, {
+        reason: verification.reason || 'Invalid signature',
+      });
+      res.status(400).json({ received: false, error: verification.reason || 'Invalid Stripe signature' });
+      return;
+    }
+
+    let eventType = 'unknown';
+    let eventId = 'unknown';
+    try {
+      const parsed = JSON.parse(rawBody.toString('utf8')) as { id?: string; type?: string };
+      eventId = String(parsed.id || 'unknown').slice(0, 64);
+      eventType = String(parsed.type || 'unknown').slice(0, 64);
+    } catch {
+      res.status(400).json({ received: false, error: 'Malformed JSON payload' });
+      return;
+    }
+
+    auditLedger.append('BILLING_WEBHOOK_VERIFIED', clientIp, null, {
+      eventId,
+      eventType,
+      timestamp: verification.timestamp ?? 0,
+    });
+    res.json({ received: true, eventId, eventType });
+  });
+
+  // 35. Live Stripe Webhook HMAC-SHA-256 & Replay-Window Self-Test Proof
+  app.post('/api/strata/billing/webhook-self-test', jsonParser, (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    const clientIp = getClientIp(req);
+    const ephemeralSecret = `whsec_test_${crypto.randomBytes(24).toString('hex')}`;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const samplePayload = Buffer.from(
+      JSON.stringify({
+        id: `evt_strata_proof_${crypto.randomBytes(6).toString('hex')}`,
+        type: 'checkout.session.completed',
+        data: { object: { metadata: { strata_plan_tier: 'pro' } } },
+      }),
+      'utf8'
+    );
+
+    const sign = (ts: number, body: Buffer) => {
+      const mac = crypto
+        .createHmac('sha256', ephemeralSecret)
+        .update(Buffer.concat([Buffer.from(`${ts}.`, 'utf8'), body]))
+        .digest('hex');
+      return `t=${ts},v1=${mac}`;
+    };
+
+    // 1. Valid signature
+    const validCheck = verifyStripeWebhookSignature(samplePayload, sign(nowSec, samplePayload), ephemeralSecret);
+
+    // 2. Tampered body (1-byte modification)
+    const tamperedBody = Buffer.from(samplePayload);
+    tamperedBody[tamperedBody.length - 3] ^= 0x01;
+    const tamperedCheck = verifyStripeWebhookSignature(tamperedBody, sign(nowSec, samplePayload), ephemeralSecret);
+
+    // 3. Replay attack (timestamp 600s old > 300s tolerance)
+    const staleTs = nowSec - 600;
+    const replayCheck = verifyStripeWebhookSignature(samplePayload, sign(staleTs, samplePayload), ephemeralSecret);
+
+    const checks = [
+      {
+        name: 'HMAC-SHA-256 Raw-Body Signature Verification',
+        passed: validCheck.valid,
+        detail: 'Valid Stripe-Signature over exact raw JSON bytes accepted via crypto.timingSafeEqual',
+      },
+      {
+        name: '1-Byte Payload Tamper Guard',
+        passed: !tamperedCheck.valid,
+        detail: `Tampered payload rejected (${tamperedCheck.reason || 'signature mismatch'})`,
+      },
+      {
+        name: '5-Minute Replay Attack Guard',
+        passed: !replayCheck.valid,
+        detail: `600s-old replayed event rejected (${replayCheck.reason || 'timestamp outside window'})`,
+      },
+    ];
+
+    const ok = checks.every((c) => c.passed);
+    auditLedger.append('BILLING_WEBHOOK_VERIFIED', clientIp, session.cid, {
+      mode: 'self-test',
+      ok,
+      checksPassed: checks.filter((c) => c.passed).length,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok, checks });
   });
 
   // Mount Vite dev middleware in development or serve built dist/ in production

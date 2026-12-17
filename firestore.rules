@@ -1,0 +1,268 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global hardened helper primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isVerifiedOwner(accountId) {
+      return isVerifiedUser() && request.auth.uid == accountId;
+    }
+
+    // Master Gate helper for subcollections
+    function parentAccountOwnedByRequester(accountId) {
+      return exists(/databases/$(database)/documents/accounts/$(accountId)) &&
+        get(/databases/$(database)/documents/accounts/$(accountId)).data.ownerId == request.auth.uid;
+    }
+
+    // Validation Blueprint 1: CustomerAccount
+    function isValidCustomerAccount(data, accountId) {
+      return data.ownerId is string &&
+        data.ownerId.size() >= 1 &&
+        data.ownerId.size() <= 128 &&
+        data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == accountId &&
+        data.companyName is string &&
+        data.companyName.size() >= 1 &&
+        data.companyName.size() <= 80 &&
+        data.planTier is string &&
+        data.planTier.size() >= 3 &&
+        data.planTier.size() <= 16 &&
+        data.planTier in ['starter', 'pro', 'enterprise'] &&
+        data.region is string &&
+        data.region.size() >= 10 &&
+        data.region.size() <= 32 &&
+        data.region in ['australia-southeast1', 'australia-southeast2'] &&
+        data.monthlyQuotaGb is number &&
+        data.monthlyQuotaGb >= 10 &&
+        data.monthlyQuotaGb <= 100000 &&
+        data.usedBytes is number &&
+        data.usedBytes >= 0 &&
+        data.usedBytes <= 109951162777600 &&
+        data.activeDeviceCount is number &&
+        data.activeDeviceCount >= 0 &&
+        data.activeDeviceCount <= 1000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint 2: DeviceFleetKey
+    function isValidDeviceFleetKey(data, accountId) {
+      return data.ownerId is string &&
+        data.ownerId.size() >= 1 &&
+        data.ownerId.size() <= 128 &&
+        data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == accountId &&
+        data.deviceName is string &&
+        data.deviceName.size() >= 1 &&
+        data.deviceName.size() <= 64 &&
+        data.platform is string &&
+        data.platform.size() >= 3 &&
+        data.platform.size() <= 16 &&
+        data.platform in ['android', 'rust-linux', 'browser'] &&
+        data.keyPrefix is string &&
+        data.keyPrefix.size() >= 8 &&
+        data.keyPrefix.size() <= 32 &&
+        data.keyPrefix.matches('^[a-zA-Z0-9_]+$') &&
+        data.keyHashSha256 is string &&
+        data.keyHashSha256.size() == 64 &&
+        data.keyHashSha256.matches('^[0-9a-f]{64}$') &&
+        data.status is string &&
+        data.status.size() >= 6 &&
+        data.status.size() <= 10 &&
+        data.status in ['active', 'revoked'] &&
+        data.bondedBytes is number &&
+        data.bondedBytes >= 0 &&
+        data.bondedBytes <= 109951162777600 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint 3: UsageMeteringRecord
+    function isValidUsageRecord(data, accountId) {
+      return data.ownerId is string &&
+        data.ownerId.size() >= 1 &&
+        data.ownerId.size() <= 128 &&
+        data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == accountId &&
+        data.deviceKeyId is string &&
+        isValidId(data.deviceKeyId) &&
+        data.sessionCid is string &&
+        data.sessionCid.size() == 16 &&
+        data.sessionCid.matches('^[0-9a-f]{16}$') &&
+        data.bytesBonded is number &&
+        data.bytesBonded > 0 &&
+        data.bytesBonded <= 10737418240 &&
+        data.fecRecoveredShards is number &&
+        data.fecRecoveredShards >= 0 &&
+        data.fecRecoveredShards <= 100000 &&
+        data.estimatedCostAud is number &&
+        data.estimatedCostAud >= 0 &&
+        data.estimatedCostAud <= 100000 &&
+        data.recordedAt is timestamp;
+    }
+
+    // Collection 1: Customer Accounts (/accounts/{accountId})
+    match /accounts/{accountId} {
+      allow get: if isVerifiedOwner(accountId) && isValidId(accountId);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(accountId) &&
+        isValidId(accountId) &&
+        incoming().keys().hasAll([
+          'ownerId', 'companyName', 'planTier', 'region',
+          'monthlyQuotaGb', 'usedBytes', 'activeDeviceCount',
+          'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'ownerId', 'companyName', 'planTier', 'region',
+          'monthlyQuotaGb', 'usedBytes', 'activeDeviceCount',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidCustomerAccount(incoming(), accountId) &&
+        incoming().usedBytes == 0 &&
+        incoming().activeDeviceCount == 0 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(accountId) &&
+        isValidId(accountId) &&
+        isValidCustomerAccount(incoming(), accountId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action: Update workspace profile / plan settings
+          incoming().diff(existing()).affectedKeys().hasOnly(['companyName', 'planTier', 'region', 'monthlyQuotaGb', 'updatedAt']) ||
+          // Action: Update active device counter on key mint/revoke
+          incoming().diff(existing()).affectedKeys().hasOnly(['activeDeviceCount', 'updatedAt']) ||
+          // Action: Monotonic usage metering increment
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['usedBytes', 'updatedAt']) &&
+            incoming().usedBytes >= existing().usedBytes
+          )
+        );
+
+      allow delete: if false;
+
+      // Collection 2: Revocable Device Fleet Keys (/accounts/{accountId}/deviceKeys/{keyId})
+      match /deviceKeys/{keyId} {
+        allow get: if isVerifiedOwner(accountId) &&
+          isValidId(accountId) &&
+          isValidId(keyId) &&
+          parentAccountOwnedByRequester(accountId);
+
+        allow list: if isVerifiedOwner(accountId) &&
+          resource.data.ownerId == request.auth.uid &&
+          parentAccountOwnedByRequester(accountId);
+
+        allow create: if isVerifiedOwner(accountId) &&
+          isValidId(accountId) &&
+          isValidId(keyId) &&
+          incoming().keys().hasAll([
+            'ownerId', 'deviceName', 'platform', 'keyPrefix',
+            'keyHashSha256', 'status', 'bondedBytes', 'createdAt', 'updatedAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'ownerId', 'deviceName', 'platform', 'keyPrefix',
+            'keyHashSha256', 'status', 'bondedBytes', 'createdAt', 'updatedAt'
+          ]) &&
+          isValidDeviceFleetKey(incoming(), accountId) &&
+          incoming().status == 'active' &&
+          incoming().bondedBytes == 0 &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          parentAccountOwnedByRequester(accountId);
+
+        allow update: if isVerifiedOwner(accountId) &&
+          isValidId(accountId) &&
+          isValidId(keyId) &&
+          isValidDeviceFleetKey(incoming(), accountId) &&
+          // Terminal state lock: revoked keys can never be modified again
+          existing().status == 'active' &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().keyPrefix == existing().keyPrefix &&
+          incoming().keyHashSha256 == existing().keyHashSha256 &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          parentAccountOwnedByRequester(accountId) &&
+          (
+            // Action: Revoke key (terminal transition active -> revoked)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+              incoming().status == 'revoked'
+            ) ||
+            // Action: Rename device while active
+            incoming().diff(existing()).affectedKeys().hasOnly(['deviceName', 'updatedAt']) ||
+            // Action: Monotonic bonded bytes metering update while active
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['bondedBytes', 'updatedAt']) &&
+              incoming().bondedBytes >= existing().bondedBytes
+            )
+          );
+
+        allow delete: if false;
+      }
+
+      // Collection 3: Immutable Usage Metering Records (/accounts/{accountId}/usageRecords/{recordId})
+      match /usageRecords/{recordId} {
+        allow get: if isVerifiedOwner(accountId) &&
+          isValidId(accountId) &&
+          isValidId(recordId) &&
+          parentAccountOwnedByRequester(accountId);
+
+        allow list: if isVerifiedOwner(accountId) &&
+          resource.data.ownerId == request.auth.uid &&
+          parentAccountOwnedByRequester(accountId);
+
+        allow create: if isVerifiedOwner(accountId) &&
+          isValidId(accountId) &&
+          isValidId(recordId) &&
+          incoming().keys().hasAll([
+            'ownerId', 'deviceKeyId', 'sessionCid',
+            'bytesBonded', 'fecRecoveredShards', 'estimatedCostAud', 'recordedAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'ownerId', 'deviceKeyId', 'sessionCid',
+            'bytesBonded', 'fecRecoveredShards', 'estimatedCostAud', 'recordedAt'
+          ]) &&
+          isValidUsageRecord(incoming(), accountId) &&
+          incoming().recordedAt == request.time &&
+          parentAccountOwnedByRequester(accountId) &&
+          exists(/databases/$(database)/documents/accounts/$(accountId)/deviceKeys/$(incoming().deviceKeyId)) &&
+          get(/databases/$(database)/documents/accounts/$(accountId)/deviceKeys/$(incoming().deviceKeyId)).data.status == 'active' &&
+          getAfter(/databases/$(database)/documents/accounts/$(accountId)).data.usedBytes >=
+            get(/databases/$(database)/documents/accounts/$(accountId)).data.usedBytes;
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}

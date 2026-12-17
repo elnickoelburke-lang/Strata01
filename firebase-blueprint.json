@@ -1,0 +1,204 @@
+{
+  "entities": {
+    "CustomerAccount": {
+      "title": "CustomerAccount",
+      "description": "Tenant workspace for a Strata commercial customer storing plan tier, Australian region preference, quota, and metered usage counters (no PII stored).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the account owner."
+        },
+        "companyName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Customer organization or fleet display name."
+        },
+        "planTier": {
+          "type": "string",
+          "enum": ["starter", "pro", "enterprise"],
+          "description": "Subscription tier governing included monthly bonded GB."
+        },
+        "region": {
+          "type": "string",
+          "enum": ["australia-southeast1", "australia-southeast2"],
+          "description": "Preferred Australian sovereign cloud region."
+        },
+        "monthlyQuotaGb": {
+          "type": "number",
+          "description": "Monthly bonded transfer quota in GB (10 to 100000)."
+        },
+        "usedBytes": {
+          "type": "number",
+          "description": "Cumulative metered bonded bytes recorded for this workspace."
+        },
+        "activeDeviceCount": {
+          "type": "number",
+          "description": "Current count of active revocable device keys."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when workspace was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest workspace update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "companyName",
+        "planTier",
+        "region",
+        "monthlyQuotaGb",
+        "usedBytes",
+        "activeDeviceCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DeviceFleetKey": {
+      "title": "DeviceFleetKey",
+      "description": "Revocable field-device credential record storing only the non-secret prefix and SHA-256 hash of the key (raw secret is never persisted).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owning customer."
+        },
+        "deviceName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Human-friendly device label (e.g. Samsung S24 Field Unit 1)."
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["android", "rust-linux", "browser"],
+          "description": "Target agent runtime platform."
+        },
+        "keyPrefix": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_]+$",
+          "description": "Visible non-secret key prefix for operator identification."
+        },
+        "keyHashSha256": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "SHA-256 hex digest of the generated device secret."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "revoked"],
+          "description": "Credential lifecycle state; revoked is terminal."
+        },
+        "bondedBytes": {
+          "type": "number",
+          "description": "Cumulative bonded bytes attributed to this device key."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when key was minted."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest status or usage update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "deviceName",
+        "platform",
+        "keyPrefix",
+        "keyHashSha256",
+        "status",
+        "bondedBytes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UsageMeteringRecord": {
+      "title": "UsageMeteringRecord",
+      "description": "Immutable append-only usage metering ledger entry tying bonded bytes, FEC recovery, and AUD billing estimate to an active device key and session CID.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owning customer."
+        },
+        "deviceKeyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Document ID of the attributed DeviceFleetKey."
+        },
+        "sessionCid": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 16,
+          "pattern": "^[0-9a-f]{16}$",
+          "description": "64-bit Strata Connection ID (16 lowercase hex chars)."
+        },
+        "bytesBonded": {
+          "type": "number",
+          "description": "Positive number of bonded bytes recorded in this interval."
+        },
+        "fecRecoveredShards": {
+          "type": "number",
+          "description": "XOR-FEC shards reconstructed during this interval."
+        },
+        "estimatedCostAud": {
+          "type": "number",
+          "description": "Calculated AUD metering charge for this record."
+        },
+        "recordedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server timestamp of metering entry."
+        }
+      },
+      "required": [
+        "ownerId",
+        "deviceKeyId",
+        "sessionCid",
+        "bytesBonded",
+        "fecRecoveredShards",
+        "estimatedCostAud",
+        "recordedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/CustomerAccount" },
+      "description": "Per-customer SaaS workspace document keyed by owner UID."
+    },
+    "/accounts/{accountId}/deviceKeys/{keyId}": {
+      "schema": { "$ref": "#/entities/DeviceFleetKey" },
+      "description": "Revocable field-device API keys belonging to a customer account."
+    },
+    "/accounts/{accountId}/usageRecords/{recordId}": {
+      "schema": { "$ref": "#/entities/UsageMeteringRecord" },
+      "description": "Append-only bonded data usage and billing metering ledger entries."
+    }
+  }
+}

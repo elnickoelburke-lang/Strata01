@@ -18,6 +18,7 @@ mod crypto;
 mod fec;
 mod p384;
 mod pq_hybrid;
+mod reed_solomon;
 mod semantlink;
 mod tun_router;
 mod wire;

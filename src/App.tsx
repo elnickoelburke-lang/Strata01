@@ -15,14 +15,16 @@ import { LiveTunnelView } from './components/LiveTunnelView';
 import { PhoneHandoffView } from './components/PhoneHandoffView';
 import { NativeKitView } from './components/NativeKitView';
 import { SystemSelfModelView } from './components/SystemSelfModelView';
+import { FleetBillingView } from './components/FleetBillingView';
 
-type AppTab = 'tunnel' | 'self-model' | 'handoff' | 'native';
+type AppTab = 'tunnel' | 'self-model' | 'handoff' | 'native' | 'fleet';
 
 const TABS: Array<{ id: AppTab; label: string }> = [
   { id: 'tunnel', label: 'Live Tunnel' },
   { id: 'self-model', label: 'Self-Model' },
   { id: 'handoff', label: 'Phone Handoff' },
   { id: 'native', label: 'Native Kit' },
+  { id: 'fleet', label: 'Fleet & Billing' },
 ];
 
 export default function App() {
@@ -219,6 +221,8 @@ export default function App() {
         )}
 
         {tab === 'native' && <NativeKitView snapshot={snapshot} />}
+
+        {tab === 'fleet' && <FleetBillingView snapshot={snapshot} />}
       </main>
 
       <footer className="border-t border-slate-800/80 mt-8 py-4 px-6">
