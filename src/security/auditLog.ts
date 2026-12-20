@@ -9,8 +9,8 @@
 
 import crypto from 'node:crypto';
 import {
-  DualIdentityKeyPair,
-  DualSignatureBundle,
+  type DualIdentityKeyPair,
+  type DualSignatureBundle,
   dualSignPayload,
   dualVerifyPayload,
 } from './cryptoAgility.ts';
