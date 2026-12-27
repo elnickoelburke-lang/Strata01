@@ -141,6 +141,7 @@ class StrataVpnService : VpnService() {
         controller.notifyVpnStateChanged("active")
 
         tunnelJob = scope.launch {
+            val tunnelScope = this
             val creds = runCatching { bonding.session ?: bonding.bootstrapSession(httpUrl) }
                 .onFailure { err ->
                     controller.notifyVpnStateChanged("error", "Session bootstrap failed: ${err.message}")
@@ -177,7 +178,7 @@ class StrataVpnService : VpnService() {
                             ?: DatagramSocket().apply { protect(this) }
                         sock.soTimeout = 0
                         pinnedSockets[slot] = sock
-                        launchReturnReceiver(this, slot, sock, p384, creds.cidBytes, tunOut, tunWriteLock)
+                        launchReturnReceiver(tunnelScope, slot, sock, p384, creds.cidBytes, tunOut, tunWriteLock)
                     }
                 }
             }
