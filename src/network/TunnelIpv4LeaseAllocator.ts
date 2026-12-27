@@ -13,7 +13,7 @@ function ipv4ToNumber(value: string): number {
   if (parts.length !== 4) throw new Error('Invalid IPv4 address');
   let result = 0;
   for (const part of parts) {
-    if (!/^(0|[1-9]\\d{0,2})$/.test(part)) throw new Error('Invalid IPv4 address');
+    if (!/^(0|[1-9]\d{0,2})$/.test(part)) throw new Error('Invalid IPv4 address');
     const octet = Number(part);
     if (octet > 255) throw new Error('Invalid IPv4 address');
     result = (result * 256 + octet) >>> 0;
@@ -26,7 +26,7 @@ function numberToIpv4(value: number): string {
 }
 
 function parsePool(cidr: string): { first: number; last: number; gateway: number; prefixLength: number } {
-  const match = /^(\\d{1,3}(?:\\.\\d{1,3}){3})\\/(\\d{1,2})$/.exec(cidr);
+  const match = /^(\d{1,3}(?:\\.\d{1,3}){3})\\/(\d{1,2})$/.exec(cidr);
   if (!match) throw new Error('STRATA_TUNNEL_POOL_CIDR must be an IPv4 CIDR');
   const address = ipv4ToNumber(match[1]);
   const prefixLength = Number(match[2]);
