@@ -171,10 +171,9 @@ pub async fn run_two_way_bonded_tunnel(
             Some(Arc::new(f))
         }
         Err(e) => {
-            eprintln!(
-                "[TUN] Could not open /dev/net/tun `{tun_name}` ({e}); running UDP loopback echo verification mode"
-            );
-            None
+            return Err(format!(
+                "[TUN] Could not open /dev/net/tun `{tun_name}` ({e}); refusing to continue in echo-verification mode"
+            ));
         }
     };
 
