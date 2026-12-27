@@ -26,7 +26,7 @@ function numberToIpv4(value: number): string {
 }
 
 function parsePool(cidr: string): { first: number; last: number; gateway: number; prefixLength: number } {
-  const match = /^(\d{1,3}(?:\\.\d{1,3}){3})\\/(\d{1,2})$/.exec(cidr);
+  const match = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(cidr);
   if (!match) throw new Error('STRATA_TUNNEL_POOL_CIDR must be an IPv4 CIDR');
   const address = ipv4ToNumber(match[1]);
   const prefixLength = Number(match[2]);
