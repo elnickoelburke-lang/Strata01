@@ -1939,7 +1939,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       res.status(401).json({ error: 'Invalid session credentials' });
       return;
     }
+    if (Date.now() - session.lastActivityAt > SESSION_TTL_MS) {
+      cleanupSessionTimers(session);
+      tunnelLeaseAllocator.release(cid);
+      sessions.delete(cid);
+      res.status(401).json({ error: 'Session expired; create a new session' });
+      return;
+    }
     const clientIp = getClientIp(req);
+    session.lastActivityAt = Date.now();
     recordIpObservation(session, clientIp, PathSlot.HTTP_FETCH);
     res.json({
       cid: session.cid,
