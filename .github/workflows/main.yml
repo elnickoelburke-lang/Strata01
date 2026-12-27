@@ -19,9 +19,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
       - name: Install dependencies
-        run: npm ci
+        run: bun install --frozen-lockfile
       - name: TypeScript type-check (lint)
         id: lint
         run: npm run lint
@@ -267,10 +269,8 @@ jobs:
             adb logcat -c
             adb shell am start -W -n io.strata.duallink.verify/io.strata.duallink.PhysicalVerificationActivity
             sleep 4
-            if adb logcat -d AndroidRuntime:E *:S | grep -q "FATAL EXCEPTION"; then
-              adb logcat -d AndroidRuntime:E *:S
-              exit 1
-            fi
+            adb logcat -d AndroidRuntime:E '*:S' | tee /tmp/android-runtime.log
+            ! grep -q "FATAL EXCEPTION" /tmp/android-runtime.log
             echo "PhysicalVerificationActivity launched cleanly on AVD (ci_emulator)."
       - name: Emit machine-readable Emulator Smoke checks JSON (provenance=ci_emulator)
         if: always()
