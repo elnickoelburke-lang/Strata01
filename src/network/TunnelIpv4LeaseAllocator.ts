@@ -43,13 +43,13 @@ export class TunnelIpv4LeaseAllocator {
   private readonly pool: ReturnType<typeof parsePool>;
   private readonly leasesByCid = new Map<string, TunnelIpv4Lease>();
   private readonly cidsByAddress = new Map<string, string>();
+  private readonly mtu: number;
+  private readonly firstHostOffset: number;
 
-  constructor(
-    cidr = '10.88.0.0/24',
-    private readonly mtu = 1380,
-    private readonly firstHostOffset = 10
-  ) {
+  constructor(cidr = '10.88.0.0/24', mtu = 1380, firstHostOffset = 10) {
     this.pool = parsePool(cidr);
+    this.mtu = mtu;
+    this.firstHostOffset = firstHostOffset;
     if (!Number.isInteger(mtu) || mtu < 576 || mtu > 9000) throw new Error('Invalid tunnel MTU');
     if (!Number.isInteger(firstHostOffset) || firstHostOffset < 2 || this.pool.first - 2 + firstHostOffset > this.pool.last) {
       throw new Error('Tunnel pool has no usable client addresses after reserved infrastructure addresses');
