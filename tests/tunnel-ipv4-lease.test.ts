@@ -3,7 +3,7 @@ import test from 'node:test';
 import { TunnelIpv4LeaseAllocator } from '../src/network/TunnelIpv4LeaseAllocator.ts';
 
 test('allocates unique IPv4 leases and reserves the gateway address', () => {
-  const allocator = new TunnelIpv4LeaseAllocator('10.88.0.0/29');
+  const allocator = new TunnelIpv4LeaseAllocator('10.88.0.0/29', 1380, 2);
   const first = allocator.allocate('cid-one');
   const second = allocator.allocate('cid-two');
 
@@ -16,7 +16,7 @@ test('allocates unique IPv4 leases and reserves the gateway address', () => {
 });
 
 test('reuses the same lease for a session join and resolves reverse ownership', () => {
-  const allocator = new TunnelIpv4LeaseAllocator('10.88.0.0/29');
+  const allocator = new TunnelIpv4LeaseAllocator('10.88.0.0/29', 1380, 2);
   const initial = allocator.allocate('cid-one');
   const joined = allocator.allocate('cid-one');
 
@@ -26,7 +26,7 @@ test('reuses the same lease for a session join and resolves reverse ownership', 
 });
 
 test('releases leases for expired or evicted sessions without reusing active addresses', () => {
-  const allocator = new TunnelIpv4LeaseAllocator('10.88.0.0/29');
+  const allocator = new TunnelIpv4LeaseAllocator('10.88.0.0/29', 1380, 2);
   const first = allocator.allocate('cid-one');
   const second = allocator.allocate('cid-two');
 
@@ -37,7 +37,7 @@ test('releases leases for expired or evicted sessions without reusing active add
 });
 
 test('fails closed when the address pool is exhausted', () => {
-  const allocator = new TunnelIpv4LeaseAllocator('10.88.0.0/30');
+  const allocator = new TunnelIpv4LeaseAllocator('10.88.0.0/30', 1380, 2);
   allocator.allocate('cid-one');
   assert.throws(() => allocator.allocate('cid-two'), /pool exhausted/);
 });
