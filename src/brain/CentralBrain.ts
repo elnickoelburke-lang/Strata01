@@ -17,22 +17,28 @@
  *   8. Concurrency & conflict-prevention admission arbiter
  */
 
-import {
+import type {
   AutopilotDecision,
   BrowserCapabilityAudit,
   ServerIntrospection,
-} from '../protocol/introspection';
-import { PathSlot } from '../protocol/wire';
+} from '../protocol/introspection.ts';
+import { PathSlot } from '../protocol/wire.ts';
 import type {
   ClientPathRuntime,
   DeviceNetworkInfo,
   RealSchedulerMode,
   ServerSessionState,
-} from '../transport/StrataClient';
+} from '../transport/StrataClient.ts';
+import type { NativeDualLinkState } from '../transport/NativeDualLinkBridge.ts';
 
 export type PortKind = 'transport-socket' | 'hardware-io' | 'server-slot';
 export type PortLifecycleState = 'available' | 'occupied' | 'reserved' | 'locked' | 'offline';
-export type OperationKind = 'file-transfer' | 'voice-record' | 'datagram-burst' | 'validation-suite';
+export type OperationKind =
+  | 'file-transfer'
+  | 'voice-record'
+  | 'datagram-burst'
+  | 'validation-suite'
+  | 'semantic-stream';
 
 export interface OccupiedPortRecord {
   portId: string;
@@ -74,6 +80,7 @@ export interface SubsystemReports {
   queuedOutboxCount: number;
   authenticated: boolean;
   cid: string;
+  nativeDualLink?: NativeDualLinkState;
 }
 
 export interface BrainStateSnapshot {
@@ -100,6 +107,7 @@ export interface BrainStateSnapshot {
     fecRecoveredTotal: number;
     observedIpsCount: number;
     queuedOutboxCount: number;
+    nativePhysicalRadiosOnline?: number;
   };
   securityPosture: {
     sessionAuthenticated: boolean;
@@ -107,6 +115,7 @@ export interface BrainStateSnapshot {
     webCryptoSha256: boolean;
     replaysBlocked: number;
     micHardwareAvailable: boolean;
+    nativeDualLinkAttached?: boolean;
   };
   arbitrationLog: ArbitrationDecision[];
 }
@@ -149,6 +158,11 @@ export const CONCURRENCY_MATRIX: ConcurrencyRule[] = [
     pair: 'Voice Capture + Voice Capture',
     mode: 'conflict',
     rule: 'Blocked: exclusive lock enforced on Hardware Microphone I/O port',
+  },
+  {
+    pair: 'Semantic Stream (2..9) + Control Telemetry / File / Voice',
+    mode: 'concurrent',
+    rule: 'Allowed concurrently on reserved StreamIDs 2..9; SA/SL/SE frames take mirror priority without blocking telemetry or bulk ops',
   },
   {
     pair: '10-Point Validation Suite + Any Bulk Op',
@@ -431,9 +445,9 @@ export class CentralApplicationBrain {
     const liveSlots = this.getDispatchableSlots(paths, requestedScheduler);
     const livePortIds = liveSlots.map((s) => `path-${s}`);
 
-    // 1. Exclusive lock check if validation suite is running
+    // 1. Exclusive lock check if validation suite is running (datagrams & persistent semantic streams remain exempt)
     const runningValidation = Array.from(this.activeOps.values()).find((o) => o.kind === 'validation-suite');
-    if (runningValidation && req.kind !== 'datagram-burst') {
+    if (runningValidation && req.kind !== 'datagram-burst' && req.kind !== 'semantic-stream') {
       const reason = `Blocked conflict: Validation suite (${runningValidation.opId}) holds exclusive reservation over transport ports`;
       this.recordDecision(req.label, 'blocked', reason, runningValidation.claimedPorts);
       return {
@@ -544,7 +558,15 @@ export class CentralApplicationBrain {
     ) {
       outcome = 'adapted';
       effectiveFecK = 2;
-      reason = 'Adapted for concurrency: Voice capture active on sole remaining port — tightened FEC to k=2';
+    } else if (req.kind === 'semantic-stream' && liveSlots.length >= 2) {
+      effectiveScheduler = 'mirror_redundant';
+      effectiveFecK = requestedFecK >= 2 ? requestedFecK : 2;
+      reason = `Admitted persistent semantic-stream across ${liveSlots.length}/3 ports (critical SL/SA/SE mirroring + XOR-FEC k=${effectiveFecK})`;
+    } else if (req.kind === 'semantic-stream' && liveSlots.length <= 1) {
+      outcome = 'adapted';
+      effectiveScheduler = 'min_rtt_fec';
+      effectiveFecK = 2;
+      reason = `Adapted persistent semantic-stream for ${liveSlots.length}/3 surviving port(s) — tightened XOR-FEC k=2 and 8-bit survival floor`;
     }
 
     const claimedPorts =
@@ -552,6 +574,8 @@ export class CentralApplicationBrain {
         ? ['mic-io', ...livePortIds]
         : req.kind === 'validation-suite'
         ? ['path-0', 'path-1', 'path-2', 'server-ram']
+        : req.kind === 'semantic-stream'
+        ? [...livePortIds]
         : [...livePortIds, 'server-ram'];
 
     this.activeOps.set(req.opId, {
@@ -581,7 +605,8 @@ export class CentralApplicationBrain {
    * from every subsystem's live telemetry.
    */
   public getSnapshot(reports: SubsystemReports): BrainStateSnapshot {
-    const { paths, deviceNet, browserCaps, serverState, serverIntro, queuedOutboxCount, authenticated } = reports;
+    const { paths, deviceNet, browserCaps, serverState, serverIntro, queuedOutboxCount, authenticated, nativeDualLink } =
+      reports;
     const activeOpsList = Array.from(this.activeOps.values());
     const ownerForPort = (portId: string): string | null => {
       const found = activeOpsList.find((o) => o.claimedPorts.includes(portId));
@@ -679,6 +704,29 @@ export class CentralApplicationBrain {
       },
     ];
 
+    if (nativeDualLink?.available) {
+      for (const radio of nativeDualLink.radios) {
+        const portId = `native-radio-${radio.slot}`;
+        ports.push({
+          portId,
+          label: `Native · Slot ${radio.slot} (${radio.label})`,
+          kind: 'hardware-io',
+          state: !radio.available ? 'offline' : nativeDualLink.vpnState === 'active' ? 'occupied' : 'available',
+          occupied: radio.available && nativeDualLink.vpnState === 'active',
+          reservedFor: nativeDualLink.vpnState === 'active' ? 'Android VpnService TUN' : 'Pinned Physical Dual-Link',
+          assignedCapability: `Android ConnectivityManager physical ${radio.label} binding`,
+          activeOperation: nativeDualLink.vpnState === 'active' ? 'vpn-tun (8800)' : null,
+          dependsOn: ['central-brain'],
+          cwndShards: radio.available ? 8 : 0,
+          inFlightShards: 0,
+          health: !radio.available ? 'offline' : nativeDualLink.connectionState === 'error' ? 'degraded' : 'ready',
+          detail: radio.available
+            ? `RTT ${radio.rttMs !== null ? `${radio.rttMs.toFixed(1)}ms` : 'ready'}${radio.observedIp ? ` · ${radio.observedIp}` : ''}`
+            : 'Physical radio offline',
+        });
+      }
+    }
+
     const liveTransportPaths = ([PathSlot.WS_PRIMARY, PathSlot.HTTP_FETCH, PathSlot.WS_SECONDARY] as PathSlot[]).filter(
       (s) => paths[s].connected && !paths[s].manuallySevered
     ).length;
@@ -726,6 +774,7 @@ export class CentralApplicationBrain {
         fecRecoveredTotal: serverState?.totalFecRecovered ?? 0,
         observedIpsCount: serverState?.observedIps.length ?? 0,
         queuedOutboxCount,
+        nativePhysicalRadiosOnline: nativeDualLink?.available ? nativeDualLink.activeRadioCount : 0,
       },
       securityPosture: {
         sessionAuthenticated: authenticated,
@@ -733,6 +782,7 @@ export class CentralApplicationBrain {
         webCryptoSha256: browserCaps.webCryptoSha256,
         replaysBlocked: serverState?.totalReplaysRejected ?? 0,
         micHardwareAvailable: browserCaps.mediaRecorderAudio,
+        nativeDualLinkAttached: Boolean(nativeDualLink?.available),
       },
       arbitrationLog: [...this.arbitrationLog],
     };

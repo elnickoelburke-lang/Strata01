@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Check, Copy, Download, FileCheck2, Fingerprint, Lock, Play, Server, ShieldCheck } from 'lucide-react';
-import type { ClientSnapshot } from '../transport/StrataClient';
+import type { ClientSnapshot, StrataTransportClient } from '../transport/StrataClient';
 
 interface NativeKitViewProps {
+  client?: StrataTransportClient | null;
   snapshot: ClientSnapshot;
 }
 
@@ -243,46 +244,47 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Unpack strata-native-dual-link.zip
-        run: unzip -oq strata-native-dual-link.zip -d unpacked
       - uses: dtolnay/rust-toolchain@stable
       - name: Run Rust unit tests
-        working-directory: unpacked/rust-linux
+        working-directory: native/rust-linux
         run: cargo test --locked || cargo test
       - name: Compile release Linux binary
-        working-directory: unpacked/rust-linux
+        working-directory: native/rust-linux
         run: cargo build --release
       - name: Upload Linux binary artifact
         uses: actions/upload-artifact@v4
         with:
           name: strata-native-linux-x86_64
-          path: unpacked/rust-linux/target/release/strata-native
+          path: native/rust-linux/target/release/strata-native
 
   build-android-apk:
-    name: Build Android Dual-Radio + VpnService APK (API 35)
+    name: Build Unified Strata Android Dual-Link APK (API 35)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Unpack strata-native-dual-link.zip
-        run: unzip -oq strata-native-dual-link.zip -d unpacked
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
       - name: Install Android SDK 35 & Build Tools
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        run: |
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMGR" --licenses >/dev/null || true
+          "$SDKMGR" "platforms;android-35" "build-tools;35.0.0"
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Run Android JVM unit tests
+        working-directory: native/android
+        run: gradle testDebugUnitTest
       - name: Assemble debug APK
-        working-directory: unpacked/android
+        working-directory: native/android
         run: gradle assembleDebug
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: strata-duallink-android-apk
-          path: unpacked/android/app/build/outputs/apk/debug/app-debug.apk
+          path: native/android/app/build/outputs/apk/debug/app-debug.apk
 `;
 
 function formatBytes(bytes: number): string {
@@ -333,7 +335,7 @@ async function copyTextSafely(text: string): Promise<boolean> {
   }
 }
 
-export const NativeKitView: React.FC<NativeKitViewProps> = ({ snapshot }) => {
+export const NativeKitView: React.FC<NativeKitViewProps> = ({ client, snapshot }) => {
   const [scenario, setScenario] = useState<FailoverScenario>('rf-jamming-blackout');
   const [runningTest, setRunningTest] = useState(false);
   const [testResult, setTestResult] = useState<FailoverTestResult | null>(null);
@@ -784,6 +786,111 @@ export const NativeKitView: React.FC<NativeKitViewProps> = ({ snapshot }) => {
             {snapshot.cid ? snapshot.cid.slice(0, 8) : '--'} · {nativePayload?.totalFiles ?? 0} source files
           </div>
         </div>
+      </section>
+
+      {/* Integrated Android Native Dual-Link Bridge Runtime */}
+      <section className="space-y-4">
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+          <div className="space-y-1">
+            <h2 className="text-lg font-display font-semibold text-slate-100">
+              Integrated Android Native Dual-Link Component
+            </h2>
+            <p className="text-xs text-slate-400 max-w-3xl leading-relaxed">
+              Unified native Android bridge (<code className="font-mono text-cyan-300">StrataNativeBridge</code>{' '}
+              &harr; <code className="font-mono text-cyan-300">StrataDualLinkController</code>) sharing Strata01&apos;s
+              single 64-bit CID session, physical Wi-Fi + 5G + Satellite NTN radio pinning, VPN TUN consent, and
+              SemantLink v2 Contract v1.1.0 streaming.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => client?.startNativeDualLink()}
+              disabled={!snapshot.nativeDualLink.available}
+              className="px-3.5 py-2 text-xs font-semibold bg-cyan-500 text-slate-950 rounded hover:bg-cyan-400 disabled:opacity-40 cursor-pointer"
+            >
+              Start Dual-Link
+            </button>
+            <button
+              type="button"
+              onClick={() => client?.probeNativeRadios()}
+              disabled={!snapshot.nativeDualLink.available}
+              className="px-3.5 py-2 text-xs font-medium bg-[#0E1522] border border-slate-700 text-slate-100 rounded hover:border-cyan-400 disabled:opacity-40 cursor-pointer"
+            >
+              Probe Radios
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                snapshot.nativeDualLink.vpnState === 'active'
+                  ? client?.stopNativeVpnTunnel()
+                  : client?.requestNativeVpnTunnel()
+              }
+              disabled={!snapshot.nativeDualLink.available}
+              className="px-3.5 py-2 text-xs font-medium bg-[#0E1522] border border-slate-700 text-slate-100 rounded hover:border-emerald-400 disabled:opacity-40 cursor-pointer"
+            >
+              {snapshot.nativeDualLink.vpnState === 'active' ? 'Stop VPN TUN' : 'Request VPN TUN'}
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 bg-[#0B1019] border border-slate-800 rounded-md divide-y lg:divide-y-0 lg:divide-x divide-slate-800">
+          <div className="p-4">
+            <div className="text-xs text-slate-400">Host Attachment</div>
+            <div
+              className={`mt-1 text-base font-mono font-semibold ${
+                snapshot.nativeDualLink.available ? 'text-emerald-400' : 'text-amber-300'
+              }`}
+            >
+              {snapshot.nativeDualLink.available
+                ? `ANDROID BRIDGE v${snapshot.nativeDualLink.bridgeVersion}`
+                : 'WEB MULTIPATH FALLBACK'}
+            </div>
+            <div className="mt-1 text-xs font-mono text-slate-500">
+              Mode: {snapshot.nativeDualLink.transportMode} · {snapshot.nativeDualLink.connectionState}
+            </div>
+          </div>
+
+          <div className="p-4">
+            <div className="text-xs text-slate-400">Physical Radio Slots</div>
+            <div className="mt-1 text-base font-mono font-semibold text-cyan-300 tabular-nums">
+              {snapshot.nativeDualLink.activeRadioCount} / 3 Active
+            </div>
+            <div className="mt-1 text-xs font-mono text-slate-500 truncate">
+              {snapshot.nativeDualLink.radios
+                .map((r) => `${r.label}:${r.available ? 'ON' : 'OFF'}`)
+                .join(' · ')}
+            </div>
+          </div>
+
+          <div className="p-4">
+            <div className="text-xs text-slate-400">VPN TUN &amp; Permissions</div>
+            <div className="mt-1 text-base font-mono font-semibold text-slate-100 uppercase">
+              {snapshot.nativeDualLink.vpnState}
+            </div>
+            <div className="mt-1 text-xs font-mono text-slate-500">
+              VPN Consent: {snapshot.nativeDualLink.permissions.vpnConsent ? 'Granted' : 'Not granted'} · Lifecycle:{' '}
+              {snapshot.nativeDualLink.lifecycleState}
+            </div>
+          </div>
+
+          <div className="p-4">
+            <div className="text-xs text-slate-400">SemantLink v2 Readiness</div>
+            <div className="mt-1 text-base font-mono font-semibold text-emerald-400 tabular-nums">
+              {snapshot.nativeDualLink.recommendedQuantizationBits}-bit · v{snapshot.nativeDualLink.contractVersion}
+            </div>
+            <div className="mt-1 text-xs font-mono text-slate-500">
+              Handoffs: {snapshot.nativeDualLink.handoffCount} · Raw Pinning:{' '}
+              {snapshot.nativeDualLink.capabilities.rawSocketNicPinning ? 'Yes' : 'Web Only'}
+            </div>
+          </div>
+        </div>
+
+        {snapshot.nativeDualLink.lastError && (
+          <div className="p-3 rounded bg-amber-950/40 border border-amber-500/40 text-xs text-amber-200 font-mono">
+            [{snapshot.nativeDualLink.lastError.code}] {snapshot.nativeDualLink.lastError.message}
+          </div>
+        )}
       </section>
 
       {/* Section 0: Post-Quantum Hybrid (NIST FIPS 203/204), FIPS 140-3 Boundary & WORM Audit Chain */}

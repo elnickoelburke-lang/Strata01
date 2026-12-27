@@ -33,7 +33,13 @@ export interface ServerIntrospection {
   udpIngressPort?: number;
   udpActive?: boolean;
   aeadCipher?: string;
-  recommendedQuantizationBits?: number;
+  contractVersion?: string;
+  recommendedQuantizationBits?: 16 | 12 | 8;
+  estimatedLossPct?: number;
+  rttMs?: number;
+  throughputKbps?: number;
+  activePaths?: number;
+  mode?: 'normal' | 'congested' | 'degraded' | 'survival';
   limitations: Array<{
     id: string;
     scope: string;
@@ -50,7 +56,7 @@ export interface BrowserCapabilityAudit {
   mediaRecorderAudio: boolean;
   webTransportQuic: boolean;
   webRtcIce: boolean;
-  rawSocketNicPinning: false; // Strictly unavailable in browser security sandbox
+  rawSocketNicPinning: boolean; // True when hosted inside Strata Android Native Dual-Link bridge; false in browser sandbox
 }
 
 export interface ArchitectureComponentNode {

@@ -11,6 +11,7 @@ import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Holds simultaneous active Android OS Network handles across physical radios:
@@ -18,14 +19,13 @@ import java.util.concurrent.ConcurrentHashMap
  * - Slot 1: 5G NR / LTE Cellular (`TRANSPORT_CELLULAR`)
  * - Slot 2: Android 15+ Direct-to-Phone Satellite (`TRANSPORT_SATELLITE`, API 35+)
  *
- * Supports BOTH:
- * - Raw UDP socket pinning (`network.bindSocket(socket)` + `vpnService?.protect(socket)`)
- * - Direct HTTPS dual-radio pinning (`network.openConnection(url)`) so Slot 0 and Slot 1
- *   simultaneously carry traffic over two independent physical ISPs/modems.
+ * Owned exclusively by [StrataDualLinkController] so Activity UI, JS Bridge, and
+ * [StrataVpnService] share one authoritative physical radio table with zero competing callbacks.
  */
 class DualRadioManager(
     context: Context,
     private val onStateChanged: (Map<Int, RadioStatus>) -> Unit,
+    private val onPermissionError: ((String) -> Unit)? = null,
 ) {
     data class RadioStatus(
         val slot: Int,
@@ -35,13 +35,25 @@ class DualRadioManager(
         val observedIp: String? = null,
     )
 
-    private val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val appContext = context.applicationContext
+    private val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val networks = ConcurrentHashMap<Int, Network>()
     private val callbacks = mutableListOf<ConnectivityManager.NetworkCallback>()
     private val rttMap = ConcurrentHashMap<Int, Double>()
     private val ipMap = ConcurrentHashMap<Int, String>()
+    private val handoffCounter = AtomicInteger(0)
 
+    @Volatile
+    var started: Boolean = false
+        private set
+
+    @Synchronized
     fun start() {
+        if (started) {
+            emitState()
+            return
+        }
+        started = true
         registerTransport(slot = 0, label = "Wi-Fi", transport = NetworkCapabilities.TRANSPORT_WIFI)
         registerTransport(slot = 1, label = "5G/LTE", transport = NetworkCapabilities.TRANSPORT_CELLULAR)
         if (Build.VERSION.SDK_INT >= 35) {
@@ -54,7 +66,10 @@ class DualRadioManager(
         emitState()
     }
 
+    @Synchronized
     fun stop() {
+        if (!started) return
+        started = false
         for (cb in callbacks) {
             runCatching { cm.unregisterNetworkCallback(cb) }
         }
@@ -73,7 +88,10 @@ class DualRadioManager(
 
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                networks[slot] = network
+                val prev = networks.put(slot, network)
+                if (prev != null && prev != network) {
+                    handoffCounter.incrementAndGet()
+                }
                 emitState()
             }
 
@@ -82,15 +100,30 @@ class DualRadioManager(
                     networks.remove(slot)
                     rttMap.remove(slot)
                     ipMap.remove(slot)
+                    handoffCounter.incrementAndGet()
                     emitState()
                 }
             }
         }
         callbacks.add(cb)
-        runCatching { cm.requestNetwork(request, cb) }
+        try {
+            cm.requestNetwork(request, cb)
+        } catch (sec: SecurityException) {
+            onPermissionError?.invoke("Missing CHANGE_NETWORK_STATE permission for $label: ${sec.message}")
+        } catch (_: Exception) {
+            // Device may lack this transport hardware (e.g., non-cellular tablet or pre-API-35 NTN)
+        }
     }
 
     fun activeSlots(): List<Int> = networks.keys().toList().sorted()
+
+    fun handoffCount(): Int = handoffCounter.get()
+
+    fun getSnapshot(): Map<Int, RadioStatus> = linkedMapOf(
+        0 to RadioStatus(0, "Wi-Fi", networks.containsKey(0), rttMap[0], ipMap[0]),
+        1 to RadioStatus(1, "5G / LTE", networks.containsKey(1), rttMap[1], ipMap[1]),
+        2 to RadioStatus(2, "Satellite NTN", networks.containsKey(2), rttMap[2], ipMap[2]),
+    )
 
     fun updateRtt(slot: Int, rttMs: Double, observedIp: String? = null) {
         val prev = rttMap[slot]
@@ -131,11 +164,6 @@ class DualRadioManager(
     }
 
     private fun emitState() {
-        val state = linkedMapOf(
-            0 to RadioStatus(0, "Wi-Fi", networks.containsKey(0), rttMap[0], ipMap[0]),
-            1 to RadioStatus(1, "5G / LTE", networks.containsKey(1), rttMap[1], ipMap[1]),
-            2 to RadioStatus(2, "Satellite NTN", networks.containsKey(2), rttMap[2], ipMap[2]),
-        )
-        onStateChanged(state)
+        onStateChanged(getSnapshot())
     }
 }

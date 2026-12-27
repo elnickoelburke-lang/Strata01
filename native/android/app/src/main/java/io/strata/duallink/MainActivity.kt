@@ -1,263 +1,282 @@
 package io.strata.duallink
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
+import android.view.View
 import android.view.ViewGroup
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.net.URI
 
 /**
- * Field Control Activity for Strata + SemantLink Android Dual-Radio Prototype.
+ * Unified Strata01 Android Host Activity.
  *
- * - Holds live simultaneous Android OS handles to Wi-Fi (Slot 0), 5G/LTE (Slot 1), and Satellite NTN (Slot 2).
- * - Defaults to HTTPS Dual-Radio Bonding pinned to physical Wi-Fi + 5G radios so it works out of the box
- *   against your live Cloud Run / AI Studio Shared App URL with zero VPS setup.
- * - Also supports switching to Direct UDP :3001 + full two-way `StrataVpnService` TUN against a Linux/VPS host.
+ * Hosts the main Strata01 web application inside a hardened Android WebView and attaches
+ * [StrataNativeBridge] (`window.StrataNativeBridge`) backed by the single shared
+ * [StrataDualLinkController] so Strata01 directly controls physical Wi-Fi + 5G + Satellite NTN
+ * radio pinning, P-384 handshakes, SemantLink v2 reserved streams (`2..9`), and optional VPN TUN.
  */
-class MainActivity : Activity() {
+class MainActivity : Activity(), StrataDualLinkController.EventListener {
     companion object {
         private const val VPN_REQ_CODE = 8801
-        private const val DEFAULT_HTTPS_URL =
-            "https://ais-pre-mcoqztgjfq6nqik5n6uhzl-569423774740.asia-southeast1.run.app"
+        private const val NOTIF_REQ_CODE = 8802
+        private const val PREFS_NAME = "strata_unified_host"
+        private const val PREF_CONCENTRATOR_URL = "concentrator_url"
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private lateinit var radioManager: DualRadioManager
-    private lateinit var engine: StrataBondingEngine
+    private lateinit var controller: StrataDualLinkController
+    private lateinit var bridge: StrataNativeBridge
 
-    private lateinit var httpUrlInput: EditText
+    private lateinit var webView: WebView
+    private lateinit var statusLine: TextView
+    private lateinit var drawerContainer: LinearLayout
+    private lateinit var urlInput: EditText
     private lateinit var udpHostInput: EditText
     private lateinit var udpPortInput: EditText
-    private lateinit var modeBtn: Button
-    private lateinit var radioStatusView: TextView
-    private lateinit var logView: TextView
+    private lateinit var toggleDrawerBtn: Button
 
-    private var useHttpsDualRadio: Boolean = true
+    private var pendingVpnLaunch: Triple<String, String, Int>? = null
 
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val root = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#07090E"))
-        }
-        val col = LinearLayout(this).apply {
+        controller = StrataDualLinkController.getInstance(this)
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val savedUrl = prefs.getString(PREF_CONCENTRATOR_URL, StrataDualLinkController.DEFAULT_HTTPS_URL)
+            ?: StrataDualLinkController.DEFAULT_HTTPS_URL
+
+        runCatching { controller.syncSession(savedUrl, null, null) }
+        controller.ensureRadioMonitoringStarted()
+
+        bridge = StrataNativeBridge(
+            controller = controller,
+            onRequestVpnConsent = { httpUrl, udpHost, udpPort ->
+                requestAndStartVpn(httpUrl, udpHost, udpPort)
+            },
+            onStopVpnService = {
+                startService(Intent(this, StrataVpnService::class.java).setAction(StrataVpnService.ACTION_STOP))
+            },
+        )
+
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 64, 48, 64)
+            setBackgroundColor(Color.parseColor("#07090E"))
             layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+
+        // Compact native hardware telemetry strip + toggleable connection drawer
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#0B1019"))
+            setPadding(24, 18, 24, 18)
+            layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             )
         }
-        root.addView(col)
 
-        val title = TextView(this).apply {
-            text = "Strata Dual-Link Field Agent"
-            textSize = 22f
-            setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(Color.parseColor("#F8FAFC"))
-        }
-        val subtitle = TextView(this).apply {
-            text = "STRA v1 · ECDH/ECDSA P-384 · AES-256-GCM · Wi-Fi + 5G + Satellite NTN"
-            textSize = 12f
-            setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, 8, 0, 24)
-        }
-        col.addView(title)
-        col.addView(subtitle)
-
-        radioStatusView = TextView(this).apply {
-            text = "Initializing physical radio monitors..."
-            textSize = 12.5f
+        statusLine = TextView(this).apply {
+            text = "Strata Native Dual-Link · Initializing radios..."
+            textSize = 11.5f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#22D3EE"))
-            setBackgroundColor(Color.parseColor("#0B1019"))
-            setPadding(28, 24, 28, 24)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        col.addView(radioStatusView)
 
-        httpUrlInput = makeInput("Concentrator HTTPS / HTTP URL", DEFAULT_HTTPS_URL)
-        udpHostInput = makeInput("Direct UDP Host (for VPS/Linux mode)", "10.0.2.2")
-        udpPortInput = makeInput("Direct UDP Port", "3001")
-        col.addView(httpUrlInput)
-        col.addView(udpHostInput)
-        col.addView(udpPortInput)
-
-        modeBtn = makeSecondaryButton("Mode: HTTPS Dual-Radio (Wi-Fi + 5G) — Tap to Switch") {
-            useHttpsDualRadio = !useHttpsDualRadio
-            modeBtn.text = if (useHttpsDualRadio) {
-                "Mode: HTTPS Dual-Radio (Wi-Fi + 5G) — Tap to Switch"
-            } else {
-                "Mode: Direct UDP :3001 (VPS/Linux) — Tap to Switch"
+        toggleDrawerBtn = Button(this).apply {
+            text = "Native"
+            textSize = 11f
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setBackgroundColor(Color.parseColor("#1E293B"))
+            setOnClickListener {
+                drawerContainer.visibility =
+                    if (drawerContainer.visibility == View.VISIBLE) View.GONE else View.VISIBLE
             }
-            engine.clearSession()
-            appendLog("Switched transport mode -> ${if (useHttpsDualRadio) "HTTPS Dual-Radio" else "Direct UDP"}")
         }
-        val btnProbe = makeButton("1. Probe Wi-Fi + 5G & P-384 Handshake") {
-            runDualRadioProbe()
-        }
-        val btnSemantLink = makeButton("2. Send P-384 AES-256-GCM SemantLink SL Burst") {
-            sendTestBurst(isSemantLink = true)
-        }
-        val btnBonded = makeButton("3. Send 4 KB Bonded XOR-FEC + SHA-256 Proof") {
-            sendTestBurst(isSemantLink = false)
-        }
-        val btnVpnStart = makeSecondaryButton("Start System VpnService TUN (UDP VPS Mode)") {
-            requestAndStartVpn()
-        }
-        val btnVpnStop = makeSecondaryButton("Stop VpnService") {
-            startService(Intent(this, StrataVpnService::class.java).setAction(StrataVpnService.ACTION_STOP))
-            appendLog("Stopped StrataVpnService TUN.")
-        }
+        topBar.addView(statusLine)
+        topBar.addView(toggleDrawerBtn)
+        root.addView(topBar)
 
-        col.addView(modeBtn)
-        col.addView(btnProbe)
-        col.addView(btnSemantLink)
-        col.addView(btnBonded)
-        col.addView(btnVpnStart)
-        col.addView(btnVpnStop)
-
-        logView = TextView(this).apply {
-            text = "Ready. Tap Step 1 to probe Wi-Fi + 5G simultaneously and complete P-384 handshake."
-            textSize = 12f
-            typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#CBD5E1"))
+        drawerContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0B1019"))
-            setPadding(28, 24, 28, 24)
+            setPadding(24, 8, 24, 20)
+            visibility = View.GONE
+        }
+        urlInput = makeInput("Strata01 Concentrator URL", controller.httpBaseUrl)
+        udpHostInput = makeInput("Direct UDP Host (VPS/Linux)", controller.udpHost)
+        udpPortInput = makeInput("Direct UDP Port", controller.udpPort.toString())
+
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = 20 }
+            ).apply { topMargin = 12 }
         }
-        col.addView(logView)
+        val loadBtn = Button(this).apply {
+            text = "Load Strata01"
+            setTextColor(Color.parseColor("#07090E"))
+            setBackgroundColor(Color.parseColor("#22D3EE"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                val candidate = urlInput.text.toString().trim()
+                val udpHost = udpHostInput.text.toString().trim()
+                val udpPort = udpPortInput.text.toString().trim().toIntOrNull() ?: 3001
+                runCatching {
+                    val clean = controller.validateConcentratorUrl(candidate)
+                    prefs.edit().putString(PREF_CONCENTRATOR_URL, clean).apply()
+                    controller.syncSession(clean, null, null, udpHost, udpPort, null)
+                    webView.loadUrl(clean)
+                    drawerContainer.visibility = View.GONE
+                }.onFailure { err ->
+                    statusLine.text = "Invalid URL: ${err.message}"
+                }
+            }
+        }
+        val probeBtn = Button(this).apply {
+            text = "Probe Radios"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setBackgroundColor(Color.parseColor("#1E293B"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = 12
+            }
+            setOnClickListener { controller.probeRadios() }
+        }
+        actionRow.addView(loadBtn)
+        actionRow.addView(probeBtn)
 
+        drawerContainer.addView(urlInput)
+        drawerContainer.addView(udpHostInput)
+        drawerContainer.addView(udpPortInput)
+        drawerContainer.addView(actionRow)
+        root.addView(drawerContainer)
+
+        webView = WebView(this).apply {
+            setBackgroundColor(Color.parseColor("#07090E"))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            )
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            addJavascriptInterface(bridge, StrataNativeBridge.JS_OBJECT_NAME)
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val target = request?.url?.toString() ?: return true
+                    val targetHost = runCatching { URI(target).host }.getOrNull()
+                    val allowedHost = runCatching { URI(controller.httpBaseUrl).host }.getOrNull()
+                    // Keep WebView navigation strictly scoped to the configured Strata01 origin
+                    return targetHost == null || targetHost != allowedHost
+                }
+            }
+        }
+        root.addView(webView)
         setContentView(root)
 
-        radioManager = DualRadioManager(this) { statuses ->
-            runOnUiThread {
-                val lines = statuses.values.joinToString("\n") { st ->
-                    val state = if (st.available) "ONLINE" else "OFFLINE"
-                    val rtt = st.rttMs?.let { String.format("%.1fms", it) } ?: "--"
-                    val ip = st.observedIp?.let { " | $it" } ?: ""
-                    "Slot ${st.slot} [${st.label}]: $state | $rtt$ip"
-                }
-                radioStatusView.text = lines
-            }
-        }
-        radioManager.start()
-        engine = StrataBondingEngine(radioManager)
+        bridge.attachWebView(webView)
+        controller.addListener(this)
+        updateStatusBanner(controller.buildStateJson())
+        requestNotificationPermissionIfNeeded()
+        webView.loadUrl(controller.httpBaseUrl)
     }
 
-    private fun runDualRadioProbe() {
-        val httpUrl = httpUrlInput.text.toString().trim()
-        appendLog("Probing active radios & running P-384 handshake...")
-        scope.launch {
-            runCatching {
-                val (probes, epochKeys) = engine.probeRadiosAndHandshakeHttps(httpUrl)
-                val probeLine = probes.joinToString(" | ") { p ->
-                    if (p.ok) "Slot ${p.slot}=${String.format("%.1fms", p.rttMs)} (${p.observedIp})" else "Slot ${p.slot}=FAIL"
-                }
-                withContext(Dispatchers.Main) {
-                    appendLog("P-384 Epoch ${epochKeys.epoch} OK (fp=${epochKeys.keyFingerprint})")
-                    appendLog("Radios: $probeLine")
-                }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    appendLog("Error: ${err.message}")
-                }
-            }
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIF_REQ_CODE)
         }
     }
 
-    private fun sendTestBurst(isSemantLink: Boolean) {
-        val httpUrl = httpUrlInput.text.toString().trim()
-        val udpHost = udpHostInput.text.toString().trim()
-        val udpPort = udpPortInput.text.toString().trim().toIntOrNull() ?: 3001
-
-        scope.launch {
-            runCatching {
-                val payload = if (isSemantLink) {
-                    byteArrayOf('S'.code.toByte(), 'L'.code.toByte(), 2, 12) + ByteArray(388) { (it and 0xFF).toByte() }
-                } else {
-                    ByteArray(4096) { ((it * 31) and 0xFF).toByte() }
-                }
-
-                val summary = if (useHttpsDualRadio) {
-                    engine.sendBondedPayloadOverHttps(
-                        httpBaseUrl = httpUrl,
-                        payload = payload,
-                        encryptAes256Gcm = isSemantLink,
-                        fecK = 3,
-                        dropFirstShardForFecProof = !isSemantLink,
-                    )
-                } else {
-                    if (engine.session == null) engine.bootstrapSession(httpUrl)
-                    engine.sendBondedPayload(
-                        udpHost = udpHost,
-                        udpPort = udpPort,
-                        streamId = if (isSemantLink) 42 else 7,
-                        payload = payload,
-                        encryptAes256Gcm = isSemantLink,
-                    )
-                }
-                val cidHex = engine.session?.cidHex ?: "--"
-                val extra = buildString {
-                    if (summary.serverVerified != null) append(" sha256=${if (summary.serverVerified) "VERIFIED" else "MISMATCH"}")
-                    if (summary.fecRecovered > 0) append(" fecRebuilt=${summary.fecRecovered}")
-                    if (summary.p384Epoch != null) append(" P384=E${summary.p384Epoch}")
-                }
-                withContext(Dispatchers.Main) {
-                    appendLog(
-                        "[${summary.transport}] CID=$cidHex | sent=${summary.framesSent} acks=${summary.acksReceived} " +
-                            "paths=${summary.pathsUsed} SL=${summary.semantLinkKind ?: "none"}$extra",
-                    )
-                }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    appendLog("Error: ${err.message}")
-                }
-            }
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == NOTIF_REQ_CODE) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            controller.notifyNotificationPermissionResult(granted)
         }
     }
 
-    private fun requestAndStartVpn() {
+    private fun requestAndStartVpn(httpUrl: String, udpHost: String, udpPort: Int) {
+        pendingVpnLaunch = Triple(httpUrl, udpHost, udpPort)
         val prep = VpnService.prepare(this)
         if (prep != null) {
+            @Suppress("DEPRECATION")
             startActivityForResult(prep, VPN_REQ_CODE)
         } else {
-            launchVpnService()
+            controller.notifyVpnPermissionGranted()
+            launchVpnService(httpUrl, udpHost, udpPort)
         }
     }
 
     @Deprecated("Required for standard Activity VPN consent flow")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == VPN_REQ_CODE && resultCode == RESULT_OK) {
-            launchVpnService()
+        if (requestCode == VPN_REQ_CODE) {
+            val launch = pendingVpnLaunch
+            pendingVpnLaunch = null
+            if (resultCode == RESULT_OK && launch != null) {
+                controller.notifyVpnPermissionGranted()
+                launchVpnService(launch.first, launch.second, launch.third)
+            } else {
+                controller.notifyVpnPermissionDenied()
+            }
         }
     }
 
-    private fun launchVpnService() {
+    private fun launchVpnService(httpUrl: String, udpHost: String, udpPort: Int) {
         val intent = Intent(this, StrataVpnService::class.java).apply {
             action = StrataVpnService.ACTION_START
-            putExtra(StrataVpnService.EXTRA_HTTP_URL, httpUrlInput.text.toString().trim())
-            putExtra(StrataVpnService.EXTRA_UDP_HOST, udpHostInput.text.toString().trim())
-            putExtra(StrataVpnService.EXTRA_UDP_PORT, udpPortInput.text.toString().trim().toIntOrNull() ?: 3001)
+            putExtra(StrataVpnService.EXTRA_HTTP_URL, httpUrl)
+            putExtra(StrataVpnService.EXTRA_UDP_HOST, udpHost)
+            putExtra(StrataVpnService.EXTRA_UDP_PORT, udpPort)
         }
-        startService(intent)
-        appendLog("Started StrataVpnService TUN (10.88.0.2/24, MTU 1380).")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(intent)
+        } else {
+            startService(intent)
+        }
+    }
+
+    override fun onBridgeEvent(eventType: String, payload: JSONObject) {
+        if (eventType == "state_changed" || eventType == "radio_changed" || eventType == "vpn_changed") {
+            runOnUiThread { updateStatusBanner(payload) }
+        }
+    }
+
+    private fun updateStatusBanner(state: JSONObject) {
+        val count = state.optInt("activeRadioCount", 0)
+        val conn = state.optString("connectionState", "idle").uppercase()
+        val vpn = state.optString("vpnState", "inactive").uppercase()
+        val quant = state.optInt("recommendedQuantizationBits", 8)
+        statusLine.text = "NATIVE $conn · $count Radio(s) · VPN:$vpn · SL ${quant}b"
     }
 
     private fun makeInput(hintText: String, initialValue: String): EditText = EditText(this).apply {
@@ -266,42 +285,29 @@ class MainActivity : Activity() {
         setTextColor(Color.parseColor("#F8FAFC"))
         setHintTextColor(Color.parseColor("#64748B"))
         setBackgroundColor(Color.parseColor("#0F172A"))
-        setPadding(24, 20, 24, 20)
+        setPadding(20, 14, 20, 14)
+        textSize = 12.5f
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = 14 }
+        ).apply { topMargin = 8 }
     }
 
-    private fun makeButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
-        text = label
-        setTextColor(Color.parseColor("#07090E"))
-        setBackgroundColor(Color.parseColor("#22D3EE"))
-        setOnClickListener { onClick() }
-        layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = 14 }
+    override fun onResume() {
+        super.onResume()
+        controller.updateLifecycle("foreground")
     }
 
-    private fun makeSecondaryButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
-        text = label
-        setTextColor(Color.parseColor("#E2E8F0"))
-        setBackgroundColor(Color.parseColor("#1E293B"))
-        setOnClickListener { onClick() }
-        layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = 14 }
-    }
-
-    private fun appendLog(line: String) {
-        logView.text = "${logView.text}\n$line"
+    override fun onPause() {
+        controller.updateLifecycle("background")
+        super.onPause()
     }
 
     override fun onDestroy() {
-        radioManager.stop()
-        scope.cancel()
+        controller.updateLifecycle("destroyed")
+        controller.removeListener(this)
+        bridge.detachWebView()
+        webView.destroy()
         super.onDestroy()
     }
 }

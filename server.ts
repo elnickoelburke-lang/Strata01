@@ -43,6 +43,26 @@ import {
   verifyStripeWebhookSignature,
   type BillingPlanId,
 } from './src/security/stripeBilling.ts';
+import {
+  BULK_STREAM_ID_MIN,
+  CONTRACT_VERSION,
+  FLAG_SEMANTIC_KEYFRAME,
+  PLI_MIN_INTERVAL_MS,
+  SEMANTIC_MAX_FEC_BLOCKS,
+  SEMANTIC_WINDOW_MAX_BYTES,
+  SEMANTIC_WINDOW_MAX_FRAMES,
+  SESSION_MAX_SEEN_FRAME_KEYS,
+  computeCanonicalQuantBits,
+  computeOperationalMode,
+  computeTelemetryMode,
+  detectSemanticMagic,
+  isReservedSemanticStreamId,
+  type CanonicalQuantBits,
+  type SemanticFrameBroadcast,
+  type SemanticMagic,
+  type StrataPliMessage,
+  type StrataTelemetryMessage,
+} from './src/protocol/semanticContract.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -70,9 +90,27 @@ interface FecBlockState {
   reconstructed: boolean;
 }
 
+interface SemanticChunkMeta {
+  seq: number;
+  magic: SemanticMagic | 'RAW';
+  pathSlot: number;
+  fecRecovered: boolean;
+  receivedAtMs: number;
+  bytes: number;
+}
+
+interface PinnedSemanticKeyframe {
+  seq: number;
+  magic: SemanticMagic | 'RAW';
+  bytes: Uint8Array;
+  pathSlot: number;
+  fecRecovered: boolean;
+  receivedAtMs: number;
+}
+
 interface StreamAssembler {
   streamId: number;
-  kind: 'file' | 'audio' | 'datagram';
+  kind: 'file' | 'audio' | 'datagram' | 'semantic-stream';
   fileName: string;
   mimeType: string;
   expectedChunks: number;
@@ -88,6 +126,11 @@ interface StreamAssembler {
   finalizedBuffer: Buffer | null;
   serverSha256: string | null;
   verified: boolean | null;
+  semanticBytesInWindow: number;
+  semanticMeta: Map<number, SemanticChunkMeta>;
+  latestKeyframe: PinnedSemanticKeyframe | null;
+  lastPliAtMs: number;
+  pliCount: number;
 }
 
 interface ObservedIpRecord {
@@ -151,6 +194,20 @@ interface SessionP384State {
   returnSeq: number;
 }
 
+interface WsSocketSubscription {
+  pathSlot: number;
+  role: 'sender' | 'receiver' | 'duplex';
+  subscribeStreams: Set<number> | null;
+}
+
+interface IngestWindowSample {
+  at: number;
+  bytes: number;
+  fecRecovered: boolean;
+  crcError: boolean;
+  gapEstimated: number;
+}
+
 interface BondingSession {
   cid: string;
   token: string;
@@ -161,6 +218,7 @@ interface BondingSession {
   streams: Map<number, StreamAssembler>;
   datagrams: BondedDatagramEvent[];
   sockets: Map<number, Set<WebSocket>>;
+  socketMeta: Map<WebSocket, WsSocketSubscription>;
   udpPeers: Map<number, UdpPeerEndpoint>;
   p384: SessionP384State | null;
   totalFrames: number;
@@ -169,6 +227,12 @@ interface BondingSession {
   totalDuplicatesDeduped: number;
   totalReplaysRejected: number;
   seenFrameKeys: Set<string>;
+  recentIngestWindow: IngestWindowSample[];
+  highestSeqByStream: Map<number, number>;
+  lastMeasuredRttMs: number;
+  lastTelemetryBroadcastAt: number;
+  lastTelemetryKey: string;
+  telemetryTimer: ReturnType<typeof setInterval> | null;
 }
 
 const sessions = new Map<string, BondingSession>();
@@ -516,10 +580,393 @@ function decryptAes256Gcm(
   return Buffer.concat([decipher.update(ct), decipher.final()]);
 }
 
-function computeRecommendedQuantBits(activePaths: number, lossPct = 0): 12 | 10 | 8 {
-  if (activePaths <= 1 || lossPct >= 18) return 8;
-  if (lossPct >= 6) return 10;
-  return 12;
+function computeRecommendedQuantBits(
+  activePaths: number,
+  lossPct = 0,
+  rttMs = 0,
+  modeHint?: string
+): CanonicalQuantBits {
+  return computeCanonicalQuantBits(activePaths, lossPct, rttMs, modeHint);
+}
+
+const TELEMETRY_WINDOW_MS = 30_000;
+const TELEMETRY_WINDOW_MAX_SAMPLES = 256;
+
+function recordSessionIngestSample(
+  session: BondingSession,
+  sample: IngestWindowSample
+) {
+  session.recentIngestWindow.push(sample);
+  const cutoff = sample.at - TELEMETRY_WINDOW_MS;
+  while (
+    session.recentIngestWindow.length > TELEMETRY_WINDOW_MAX_SAMPLES ||
+    (session.recentIngestWindow.length > 0 && session.recentIngestWindow[0].at < cutoff)
+  ) {
+    session.recentIngestWindow.shift();
+  }
+}
+
+function computeSessionTelemetry(session: BondingSession, now = Date.now()): StrataTelemetryMessage {
+  const cutoff = now - TELEMETRY_WINDOW_MS;
+  while (session.recentIngestWindow.length > 0 && session.recentIngestWindow[0].at < cutoff) {
+    session.recentIngestWindow.shift();
+  }
+
+  const activePaths = [0, 1, 2].filter((slot) => {
+    const stat = session.pathStats[slot];
+    if (!stat) return false;
+    return stat.wsConnected || now - stat.lastSeenAt < 30_000;
+  }).length;
+
+  let receivedEvents = 0;
+  let lossEvents = 0;
+  let windowBytes = 0;
+  let oldestAt = now;
+
+  for (const s of session.recentIngestWindow) {
+    if (s.at < oldestAt) oldestAt = s.at;
+    receivedEvents += 1;
+    windowBytes += s.bytes;
+    if (s.crcError) lossEvents += 1;
+    if (s.fecRecovered) lossEvents += 1;
+    if (s.gapEstimated > 0) lossEvents += s.gapEstimated;
+  }
+
+  const denominator = receivedEvents + lossEvents;
+  const estimatedLossPct =
+    denominator > 0
+      ? Math.min(100, Math.round((lossEvents / denominator) * 1000) / 10)
+      : 0;
+
+  const spanSec = Math.max(1, (now - oldestAt) / 1000);
+  const throughputKbps = Math.round(((windowBytes * 8) / 1000 / spanSec) * 10) / 10;
+  const rttMs = session.lastMeasuredRttMs;
+
+  const mode = computeTelemetryMode(activePaths, estimatedLossPct, rttMs);
+  const operationalMode = computeOperationalMode(activePaths, estimatedLossPct, rttMs);
+  const recommendedQuantizationBits = computeCanonicalQuantBits(
+    activePaths,
+    estimatedLossPct,
+    rttMs,
+    mode
+  );
+
+  return {
+    type: 'telemetry',
+    kind: 'telemetry',
+    contractVersion: CONTRACT_VERSION,
+    mode,
+    operationalMode,
+    estimatedLossPct,
+    rttMs,
+    avgRttMs: rttMs,
+    throughputKbps,
+    activePaths,
+    activePathCount: activePaths,
+    fecRecoveredTotal: session.totalFecRecovered,
+    recommendedQuantizationBits,
+    timestampMs: now,
+  };
+}
+
+function broadcastSessionTelemetry(session: BondingSession, force = false) {
+  let hasOpenSocket = false;
+  for (const set of session.sockets.values()) {
+    for (const ws of set) {
+      if (ws.readyState === WebSocket.OPEN) {
+        hasOpenSocket = true;
+        break;
+      }
+    }
+    if (hasOpenSocket) break;
+  }
+  if (!hasOpenSocket) return;
+
+  const now = Date.now();
+  const telemetry = computeSessionTelemetry(session, now);
+  const key = `${telemetry.mode}:${telemetry.activePaths}:${telemetry.recommendedQuantizationBits}:${telemetry.estimatedLossPct}`;
+  if (!force && key === session.lastTelemetryKey && now - session.lastTelemetryBroadcastAt < 1800) {
+    return;
+  }
+  session.lastTelemetryKey = key;
+  session.lastTelemetryBroadcastAt = now;
+  broadcastJsonToSessionSockets(session, telemetry);
+}
+
+function ensureSessionTelemetryTimer(session: BondingSession) {
+  if (session.telemetryTimer) return;
+  session.telemetryTimer = setInterval(() => {
+    let openCount = 0;
+    for (const set of session.sockets.values()) {
+      for (const ws of set) {
+        if (ws.readyState === WebSocket.OPEN) openCount += 1;
+      }
+    }
+    if (openCount === 0) {
+      if (session.telemetryTimer) {
+        clearInterval(session.telemetryTimer);
+        session.telemetryTimer = null;
+      }
+      return;
+    }
+    broadcastSessionTelemetry(session, true);
+  }, 2000);
+  session.telemetryTimer.unref?.();
+}
+
+function buildSemanticFrameBroadcast(
+  streamId: number,
+  seq: number,
+  bytes: Uint8Array,
+  magic: SemanticMagic | 'RAW',
+  pathSlot: number,
+  fecRecovered: boolean,
+  receivedAtMs: number,
+  pinnedKeyframe = false
+): SemanticFrameBroadcast {
+  const payload: SemanticFrameBroadcast = {
+    type: 'semantic-frame',
+    kind: 'semantic-frame',
+    contractVersion: CONTRACT_VERSION,
+    streamId,
+    chunkIdx: seq,
+    seq,
+    totalBytes: bytes.byteLength,
+    magic,
+    payloadBase64: Buffer.from(bytes).toString('base64'),
+    fecRecovered,
+    recoveredByFec: fecRecovered,
+    pathSlot,
+    receivedAtMs,
+    receivedAt: receivedAtMs,
+  };
+  if (pinnedKeyframe) {
+    payload.pinnedKeyframe = true;
+  }
+  return payload;
+}
+
+function broadcastSemanticFrameToSubscribers(
+  session: BondingSession,
+  frameMsg: SemanticFrameBroadcast
+) {
+  const encoded = JSON.stringify(frameMsg);
+  for (const set of session.sockets.values()) {
+    for (const ws of set) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      const meta = session.socketMeta.get(ws);
+      if (meta?.role === 'sender') continue;
+      if (meta?.subscribeStreams && !meta.subscribeStreams.has(frameMsg.streamId)) continue;
+      try {
+        ws.send(encoded);
+      } catch {
+        // ignore closed socket race
+      }
+    }
+  }
+}
+
+function evictSemanticFecBlocks(stream: StreamAssembler) {
+  if (stream.kind !== 'semantic-stream') return;
+  const oldestWindowSeq = stream.chunks.keys().next().value;
+  if (oldestWindowSeq !== undefined && stream.chunks.size >= SEMANTIC_WINDOW_MAX_FRAMES) {
+    for (const [blockId, blk] of stream.fecBlocks.entries()) {
+      if (blk.baseSeq + blk.k <= oldestWindowSeq) {
+        stream.fecBlocks.delete(blockId);
+      }
+    }
+  }
+  while (stream.fecBlocks.size > SEMANTIC_MAX_FEC_BLOCKS) {
+    const oldestBlockId = stream.fecBlocks.keys().next().value;
+    if (oldestBlockId === undefined) break;
+    stream.fecBlocks.delete(oldestBlockId);
+  }
+}
+
+function storeSemanticFrame(
+  session: BondingSession,
+  stream: StreamAssembler,
+  seq: number,
+  exactBytes: Uint8Array,
+  pathSlot: number,
+  fecRecovered: boolean,
+  now: number,
+  flags: number
+) {
+  const detected = detectSemanticMagic(exactBytes);
+  const magic: SemanticMagic | 'RAW' = detected ?? 'RAW';
+  const copyBytes = exactBytes.slice();
+
+  // Replace existing seq size if ever overwritten (defensive)
+  const prev = stream.chunks.get(seq);
+  if (prev) {
+    stream.semanticBytesInWindow = Math.max(0, stream.semanticBytesInWindow - prev.byteLength);
+  }
+  stream.chunks.set(seq, copyBytes);
+  stream.semanticBytesInWindow += copyBytes.byteLength;
+  stream.semanticMeta.set(seq, {
+    seq,
+    magic,
+    pathSlot,
+    fecRecovered,
+    receivedAtMs: now,
+    bytes: copyBytes.byteLength,
+  });
+
+  // Pin latest keyframe separately outside the 256-frame sliding window so >255 consecutive
+  // SD deltas never evict the base keyframe required by SceneStateStore.
+  const isSeKeyframe =
+    detected === 'SE' &&
+    ((flags & FLAG_SEMANTIC_KEYFRAME) !== 0 || stream.latestKeyframe === null);
+  if (detected === 'SL' || isSeKeyframe) {
+    stream.latestKeyframe = {
+      seq,
+      magic,
+      bytes: copyBytes.slice(),
+      pathSlot,
+      fecRecovered,
+      receivedAtMs: now,
+    };
+  }
+
+  // Enforce dual cap: <= 256 frames AND <= 4 MB (4,194,304 bytes)
+  while (
+    stream.chunks.size > SEMANTIC_WINDOW_MAX_FRAMES ||
+    (stream.semanticBytesInWindow > SEMANTIC_WINDOW_MAX_BYTES && stream.chunks.size > 1)
+  ) {
+    const oldestSeq = stream.chunks.keys().next().value;
+    if (oldestSeq === undefined) break;
+    const evicted = stream.chunks.get(oldestSeq);
+    stream.chunks.delete(oldestSeq);
+    stream.semanticMeta.delete(oldestSeq);
+    if (evicted) {
+      stream.semanticBytesInWindow = Math.max(0, stream.semanticBytesInWindow - evicted.byteLength);
+    }
+  }
+
+  evictSemanticFecBlocks(stream);
+
+  const frameMsg = buildSemanticFrameBroadcast(
+    stream.streamId,
+    seq,
+    copyBytes,
+    magic,
+    pathSlot,
+    fecRecovered,
+    now,
+    false
+  );
+  broadcastSemanticFrameToSubscribers(session, frameMsg);
+}
+
+interface PliDispatchOutcome {
+  ok: boolean;
+  status: 200 | 400 | 403 | 429;
+  error?: string;
+  retryAfterMs?: number;
+  forwardedCount?: number;
+  pinnedKeyframe?: SemanticFrameBroadcast | null;
+}
+
+function handleAuthorizedPli(
+  session: BondingSession,
+  streamId: number,
+  rawReason: unknown,
+  requestedAtMsInput: unknown,
+  originSocket: WebSocket | null,
+  extra?: { missingBaseSeq?: number; lastGoodSeq?: number }
+): PliDispatchOutcome {
+  if (!isReservedSemanticStreamId(streamId)) {
+    return {
+      ok: false,
+      status: 400,
+      error: `PLI streamId must be in reserved semantic range 2..9 (got ${streamId})`,
+    };
+  }
+
+  const now = Date.now();
+  const stream = getOrCreateStream(session, streamId);
+  stream.kind = 'semantic-stream';
+
+  const elapsed = now - stream.lastPliAtMs;
+  if (stream.lastPliAtMs > 0 && elapsed < PLI_MIN_INTERVAL_MS) {
+    return {
+      ok: false,
+      status: 429,
+      error: `PLI rate limit exceeded (min ${PLI_MIN_INTERVAL_MS} ms between requests per stream)`,
+      retryAfterMs: PLI_MIN_INTERVAL_MS - elapsed,
+    };
+  }
+
+  stream.lastPliAtMs = now;
+  stream.pliCount += 1;
+
+  const reason = String(rawReason || 'missing-keyframe').slice(0, 64);
+  const requestedAtMs =
+    typeof requestedAtMsInput === 'number' && Number.isFinite(requestedAtMsInput)
+      ? requestedAtMsInput
+      : now;
+
+  const pliEvent: StrataPliMessage = {
+    type: 'pli',
+    kind: 'pli',
+    contractVersion: CONTRACT_VERSION,
+    streamId,
+    reason,
+    requestedAtMs,
+    ...(typeof extra?.missingBaseSeq === 'number' && Number.isFinite(extra.missingBaseSeq)
+      ? { missingBaseSeq: extra.missingBaseSeq }
+      : {}),
+    ...(typeof extra?.lastGoodSeq === 'number' && Number.isFinite(extra.lastGoodSeq)
+      ? { lastGoodSeq: extra.lastGoodSeq }
+      : {}),
+  };
+
+  // Forward PLI strictly within the same CID session to sender/duplex sockets
+  const encodedPli = JSON.stringify(pliEvent);
+  let forwardedCount = 0;
+  for (const set of session.sockets.values()) {
+    for (const ws of set) {
+      if (ws === originSocket || ws.readyState !== WebSocket.OPEN) continue;
+      const meta = session.socketMeta.get(ws);
+      if (meta?.role === 'receiver') continue;
+      try {
+        ws.send(encodedPli);
+        forwardedCount += 1;
+      } catch {
+        // ignore closed socket race
+      }
+    }
+  }
+
+  const pinnedKeyframe = stream.latestKeyframe
+    ? buildSemanticFrameBroadcast(
+        stream.streamId,
+        stream.latestKeyframe.seq,
+        stream.latestKeyframe.bytes,
+        stream.latestKeyframe.magic,
+        stream.latestKeyframe.pathSlot,
+        stream.latestKeyframe.fecRecovered,
+        stream.latestKeyframe.receivedAtMs,
+        true
+      )
+    : null;
+
+  // Re-emit pinned keyframe immediately to requesting WS receiver if cached
+  if (pinnedKeyframe && originSocket && originSocket.readyState === WebSocket.OPEN) {
+    try {
+      originSocket.send(JSON.stringify(pinnedKeyframe));
+    } catch {
+      // ignore closed socket race
+    }
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    forwardedCount,
+    pinnedKeyframe,
+  };
 }
 
 interface NativeProjectFile {
@@ -568,10 +1015,18 @@ async function listNativeProjectFiles(): Promise<NativeProjectFile[]> {
   return results;
 }
 
+function cleanupSessionTimers(s: BondingSession) {
+  if (s.telemetryTimer) {
+    clearInterval(s.telemetryTimer);
+    s.telemetryTimer = null;
+  }
+}
+
 function pruneIdleSessions() {
   const now = Date.now();
   for (const [cid, s] of sessions.entries()) {
     if (now - s.lastActivityAt > SESSION_TTL_MS) {
+      cleanupSessionTimers(s);
       for (const set of s.sockets.values()) {
         for (const ws of set) {
           try {
@@ -594,7 +1049,11 @@ function pruneIdleSessions() {
         oldestCid = cid;
       }
     }
-    if (oldestCid) sessions.delete(oldestCid);
+    if (oldestCid) {
+      const oldest = sessions.get(oldestCid);
+      if (oldest) cleanupSessionTimers(oldest);
+      sessions.delete(oldestCid);
+    }
   }
 }
 
@@ -630,6 +1089,7 @@ function createSession(initialIp: string): BondingSession {
       [PathSlot.WS_PRIMARY, new Set()],
       [PathSlot.WS_SECONDARY, new Set()],
     ]),
+    socketMeta: new Map(),
     udpPeers: new Map(),
     p384: null,
     totalFrames: 0,
@@ -638,6 +1098,12 @@ function createSession(initialIp: string): BondingSession {
     totalDuplicatesDeduped: 0,
     totalReplaysRejected: 0,
     seenFrameKeys: new Set(),
+    recentIngestWindow: [],
+    highestSeqByStream: new Map(),
+    lastMeasuredRttMs: 25,
+    lastTelemetryBroadcastAt: 0,
+    lastTelemetryKey: '',
+    telemetryTimer: null,
   };
 
   sessions.set(cid, session);
@@ -679,15 +1145,29 @@ function recordIpObservation(session: BondingSession, ip: string, pathSlot: numb
 function getOrCreateStream(session: BondingSession, streamId: number): StreamAssembler {
   let stream = session.streams.get(streamId);
   if (!stream) {
-    // Keep bounded stream history per session
+    // Keep bounded stream history per session while protecting active persistent semantic streams (2..9)
     if (session.streams.size >= 16) {
-      const oldestKey = session.streams.keys().next().value;
-      if (oldestKey !== undefined) session.streams.delete(oldestKey);
+      let evictKey: number | undefined;
+      for (const [k, s] of session.streams.entries()) {
+        if (s.kind !== 'semantic-stream') {
+          evictKey = k;
+          break;
+        }
+      }
+      if (evictKey !== undefined) {
+        session.streams.delete(evictKey);
+      }
     }
+    const inferredKind: StreamAssembler['kind'] =
+      streamId === 1
+        ? 'datagram'
+        : isReservedSemanticStreamId(streamId)
+          ? 'semantic-stream'
+          : 'file';
     stream = {
       streamId,
-      kind: streamId === 1 ? 'datagram' : 'file',
-      fileName: `stream-${streamId}.bin`,
+      kind: inferredKind,
+      fileName: inferredKind === 'semantic-stream' ? `semantic-${streamId}.sl` : `stream-${streamId}.bin`,
       mimeType: 'application/octet-stream',
       expectedChunks: 0,
       expectedBytes: 0,
@@ -702,6 +1182,11 @@ function getOrCreateStream(session: BondingSession, streamId: number): StreamAss
       finalizedBuffer: null,
       serverSha256: null,
       verified: null,
+      semanticBytesInWindow: 0,
+      semanticMeta: new Map(),
+      latestKeyframe: null,
+      lastPliAtMs: 0,
+      pliCount: 0,
     };
     session.streams.set(streamId, stream);
   }
@@ -758,6 +1243,13 @@ function ingestBinaryFrame(
 
   if (!crcValid) {
     pStats.crcErrors += 1;
+    recordSessionIngestSample(session, {
+      at: Date.now(),
+      bytes: raw.byteLength,
+      fecRecovered: false,
+      crcError: true,
+      gapEstimated: 0,
+    });
     return { ok: false, error: 'CRC-32 integrity check failed' };
   }
 
@@ -792,10 +1284,11 @@ function ingestBinaryFrame(
       serverTimeMs: now,
     };
   }
-  if (session.seenFrameKeys.size > 12000) {
-    // Bounded sliding window eviction
+  while (session.seenFrameKeys.size >= SESSION_MAX_SEEN_FRAME_KEYS) {
+    // Strictly bounded sliding window eviction (<= 12,000 keys)
     const firstKey = session.seenFrameKeys.values().next().value;
-    if (firstKey !== undefined) session.seenFrameKeys.delete(firstKey);
+    if (firstKey === undefined) break;
+    session.seenFrameKeys.delete(firstKey);
   }
   session.seenFrameKeys.add(replayKey);
 
@@ -820,9 +1313,16 @@ function ingestBinaryFrame(
 
   let duplicate = false;
   let fecRecoveredSeq: number | null = null;
+  let gapEstimated = 0;
 
   if (frame.type === FrameType.DATA || frame.type === FrameType.MIRROR_DUP) {
-    if (stream.chunks.size >= MAX_CHUNKS_PER_STREAM && !stream.chunks.has(frame.globalSeq)) {
+    // Only non-semantic streams enforce the fixed MAX_CHUNKS_PER_STREAM = 1200 hard cap.
+    // Persistent semantic streams use the bounded 256-frame / 4 MB keyframe-pinned sliding window.
+    if (
+      stream.kind !== 'semantic-stream' &&
+      stream.chunks.size >= MAX_CHUNKS_PER_STREAM &&
+      !stream.chunks.has(frame.globalSeq)
+    ) {
       return { ok: false, error: 'Stream chunk limit exceeded' };
     }
 
@@ -831,40 +1331,68 @@ function ingestBinaryFrame(
       stream.duplicatesIgnored += 1;
       session.totalDuplicatesDeduped += 1;
     } else {
-      const exactBytes = frame.payload.slice(0, frame.originalLen);
-      stream.chunks.set(frame.globalSeq, exactBytes);
+      const prevHigh = session.highestSeqByStream.get(frame.streamId);
+      if (prevHigh !== undefined && frame.globalSeq > prevHigh + 1) {
+        // Count small forward sequence gaps (clamped to prevent skew on stream restarts)
+        const jump = frame.globalSeq - prevHigh - 1;
+        if (jump <= 8) gapEstimated = jump;
+      }
+      if (prevHigh === undefined || frame.globalSeq > prevHigh) {
+        session.highestSeqByStream.set(frame.streamId, frame.globalSeq);
+      }
 
-      // If this is a live datagram stream (streamId === 1), decode UTF-8 payload & broadcast live receipt
-      if (stream.kind === 'datagram') {
-        const text = Buffer.from(exactBytes).toString('utf8').slice(0, 512);
-        const ev: BondedDatagramEvent = {
-          seq: frame.globalSeq,
-          streamId: frame.streamId,
+      const exactBytes = frame.payload.slice(0, frame.originalLen);
+
+      if (stream.kind === 'semantic-stream') {
+        storeSemanticFrame(
+          session,
+          stream,
+          frame.globalSeq,
+          exactBytes,
           pathSlot,
-          bytes: exactBytes.byteLength,
-          text,
-          recoveredByFec: false,
-          clientIp,
-          receivedAt: now,
-        };
-        session.datagrams.unshift(ev);
-        if (session.datagrams.length > 40) session.datagrams.pop();
-        broadcastJsonToSessionSockets(session, { kind: 'datagram', event: ev });
+          false,
+          now,
+          frame.flags
+        );
+      } else {
+        stream.chunks.set(frame.globalSeq, exactBytes);
+
+        // If this is a live datagram stream (streamId === 1), decode UTF-8 payload & broadcast live receipt
+        if (stream.kind === 'datagram') {
+          const text = Buffer.from(exactBytes).toString('utf8').slice(0, 512);
+          const ev: BondedDatagramEvent = {
+            seq: frame.globalSeq,
+            streamId: frame.streamId,
+            pathSlot,
+            bytes: exactBytes.byteLength,
+            text,
+            recoveredByFec: false,
+            clientIp,
+            receivedAt: now,
+          };
+          session.datagrams.unshift(ev);
+          if (session.datagrams.length > 40) session.datagrams.pop();
+          broadcastJsonToSessionSockets(session, { kind: 'datagram', event: ev });
+        }
       }
     }
 
     // Register shard in FEC block if FEC is enabled (fecK >= 2)
     if (frame.fecK >= 2 && frame.fecK <= 16 && frame.shardIndex < frame.fecK) {
+      const derivedBaseSeq = frame.globalSeq - frame.shardIndex;
       let block = stream.fecBlocks.get(frame.blockId);
       if (!block) {
         block = {
           k: frame.fecK,
-          baseSeq: frame.globalSeq - frame.shardIndex,
+          baseSeq: derivedBaseSeq,
           dataShards: new Map(),
           parity: null,
           reconstructed: false,
         };
         stream.fecBlocks.set(frame.blockId, block);
+      } else {
+        // Always prefer baseSeq derived from a real data shard over parityFrame.globalSeq
+        block.baseSeq = derivedBaseSeq;
       }
       if (!block.dataShards.has(frame.shardIndex)) {
         block.dataShards.set(frame.shardIndex, {
@@ -873,6 +1401,7 @@ function ingestBinaryFrame(
         });
       }
       fecRecoveredSeq = attemptBlockRecovery(session, stream, block, pathSlot, clientIp, now);
+      evictSemanticFecBlocks(stream);
     }
   } else if (frame.type === FrameType.FEC_PARITY) {
     if (frame.fecK >= 2 && frame.fecK <= 16) {
@@ -880,7 +1409,7 @@ function ingestBinaryFrame(
       if (!block) {
         block = {
           k: frame.fecK,
-          // globalSeq on parity frame carries the base sequence number of the block
+          // Temporary fallback until a data shard arrives and confirms baseSeq = globalSeq - shardIndex
           baseSeq: frame.globalSeq,
           dataShards: new Map(),
           parity: null,
@@ -890,7 +1419,20 @@ function ingestBinaryFrame(
       }
       block.parity = frame.payload;
       fecRecoveredSeq = attemptBlockRecovery(session, stream, block, pathSlot, clientIp, now);
+      evictSemanticFecBlocks(stream);
     }
+  }
+
+  recordSessionIngestSample(session, {
+    at: now,
+    bytes: raw.byteLength,
+    fecRecovered: fecRecoveredSeq !== null,
+    crcError: false,
+    gapEstimated: fecRecoveredSeq !== null ? 0 : gapEstimated,
+  });
+
+  if (fecRecoveredSeq !== null || gapEstimated > 0) {
+    broadcastSessionTelemetry(session, false);
   }
 
   return {
@@ -926,9 +1468,24 @@ function attemptBlockRecovery(
   });
 
   if (!stream.chunks.has(missingSeq)) {
-    stream.chunks.set(missingSeq, recovered.data);
     stream.fecRecoveredShards += 1;
     session.totalFecRecovered += 1;
+
+    if (stream.kind === 'semantic-stream') {
+      storeSemanticFrame(
+        session,
+        stream,
+        missingSeq,
+        recovered.data,
+        pathSlot,
+        true,
+        now,
+        0
+      );
+      return missingSeq;
+    }
+
+    stream.chunks.set(missingSeq, recovered.data);
 
     if (stream.kind === 'datagram') {
       const text = Buffer.from(recovered.data).toString('utf8').slice(0, 512);
@@ -952,8 +1509,10 @@ function attemptBlockRecovery(
 }
 
 function serializeSessionState(session: BondingSession) {
+  const telemetry = computeSessionTelemetry(session);
   return {
     cid: session.cid,
+    contractVersion: CONTRACT_VERSION,
     createdAt: session.createdAt,
     lastActivityAt: session.lastActivityAt,
     totalFrames: session.totalFrames,
@@ -961,6 +1520,8 @@ function serializeSessionState(session: BondingSession) {
     totalFecRecovered: session.totalFecRecovered,
     totalDuplicatesDeduped: session.totalDuplicatesDeduped,
     totalReplaysRejected: session.totalReplaysRejected,
+    telemetry,
+    recommendedQuantizationBits: telemetry.recommendedQuantizationBits,
     observedIps: Array.from(session.observedIps.values()),
     pathStats: session.pathStats,
     datagrams: session.datagrams.slice(0, 25),
@@ -982,13 +1543,63 @@ function serializeSessionState(session: BondingSession) {
         serverSha256: s.serverSha256,
         verified: s.verified,
         downloadReady: s.finalizedBuffer !== null,
+        windowBytes: s.kind === 'semantic-stream' ? s.semanticBytesInWindow : undefined,
+        pinnedKeyframeSeq: s.latestKeyframe?.seq ?? null,
+        fecBlocksActive: s.fecBlocks.size,
+        pliCount: s.pliCount,
       })),
   };
 }
 
-async function startServer() {
+export interface StartServerOptions {
+  port?: number;
+  udpPort?: number;
+  enableVite?: boolean;
+}
+
+export interface StartServerHandle {
+  server: http.Server;
+  udpServer: dgram.Socket;
+  port: number;
+  udpPort: number;
+  close: () => Promise<void>;
+}
+
+export async function startServer(options: StartServerOptions = {}): Promise<StartServerHandle> {
+  const bindPort = options.port !== undefined ? options.port : PORT;
+  const bindUdpPort = options.udpPort !== undefined ? options.udpPort : UDP_PORT;
+  const enableVite = options.enableVite !== undefined ? options.enableVite : true;
+
   const app = express();
   app.set('trust proxy', 1);
+
+  // Optional strict CORS allowlist (STRATA_CORS_ORIGIN=https://app1.example,https://app2.example)
+  // Never emits wildcard `*` on authenticated endpoints.
+  const allowedCorsOrigins = new Set(
+    String(process.env.STRATA_CORS_ORIGIN || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && s !== '*')
+  );
+  if (allowedCorsOrigins.size > 0) {
+    app.use((req, res, next) => {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+      if (origin && allowedCorsOrigins.has(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, x-strata-cid, x-strata-device-key'
+        );
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        if (req.method === 'OPTIONS') {
+          res.status(204).end();
+          return;
+        }
+      }
+      next();
+    });
+  }
 
   // ASD Essential Eight / ISM Security Headers (iframe-compatible: omits X-Frame-Options)
   app.use((req, res, next) => {
@@ -1052,9 +1663,15 @@ async function startServer() {
           const msg = JSON.parse(data.toString('utf8'));
           const cid = String(msg?.cid || '').toLowerCase();
           const token = String(msg?.token || '');
-          const pathSlot = Number(msg?.pathSlot);
+          const rawRole = msg?.role;
+          const role: 'sender' | 'receiver' | 'duplex' =
+            rawRole === 'sender' || rawRole === 'receiver' ? rawRole : 'duplex';
+          const pathSlot =
+            msg?.pathSlot === undefined && role === 'receiver'
+              ? PathSlot.WS_PRIMARY
+              : Number(msg?.pathSlot);
           if (
-            msg?.kind !== 'auth' ||
+            (msg?.kind !== 'auth' && msg?.type !== 'auth') ||
             !/^[0-9a-f]{16}$/.test(cid) ||
             (pathSlot !== PathSlot.WS_PRIMARY && pathSlot !== PathSlot.WS_SECONDARY)
           ) {
@@ -1067,12 +1684,21 @@ async function startServer() {
             return;
           }
 
+          let subscribeStreams: Set<number> | null = null;
+          if (Array.isArray(msg?.subscribeStreams)) {
+            const validIds = msg.subscribeStreams
+              .map((v: unknown) => Number(v))
+              .filter((id: number) => isReservedSemanticStreamId(id));
+            subscribeStreams = new Set(validIds);
+          }
+
           clearTimeout(authTimeout);
           boundSession = session;
           boundPathSlot = pathSlot;
           const slotSet = session.sockets.get(pathSlot) ?? new Set<WebSocket>();
           slotSet.add(ws);
           session.sockets.set(pathSlot, slotSet);
+          session.socketMeta.set(ws, { pathSlot, role, subscribeStreams });
           session.pathStats[pathSlot].wsConnected = true;
           session.pathStats[pathSlot].lastSeenAt = Date.now();
           recordIpObservation(session, clientIp, pathSlot);
@@ -1080,19 +1706,130 @@ async function startServer() {
           ws.send(
             JSON.stringify({
               kind: 'connected',
+              type: 'connected',
+              contractVersion: CONTRACT_VERSION,
               cid: session.cid,
               pathSlot,
+              role,
               clientIp,
               serverTimeMs: Date.now(),
             })
           );
+
+          // Immediately bootstrap subscribed receivers with any cached pinned keyframe (0-RTT scene init)
+          if (role === 'receiver' || subscribeStreams !== null) {
+            for (const stream of session.streams.values()) {
+              if (stream.kind !== 'semantic-stream' || !stream.latestKeyframe) continue;
+              if (subscribeStreams && !subscribeStreams.has(stream.streamId)) continue;
+              const kfMsg = buildSemanticFrameBroadcast(
+                stream.streamId,
+                stream.latestKeyframe.seq,
+                stream.latestKeyframe.bytes,
+                stream.latestKeyframe.magic,
+                stream.latestKeyframe.pathSlot,
+                stream.latestKeyframe.fecRecovered,
+                stream.latestKeyframe.receivedAtMs,
+                true
+              );
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify(kfMsg));
+              }
+            }
+          }
+
+          ensureSessionTelemetryTimer(session);
+          broadcastSessionTelemetry(session, true);
         } catch {
           ws.close(4000, 'Malformed auth frame');
         }
         return;
       }
 
-      if (!isBinary) return;
+      if (!isBinary) {
+        // Post-auth JSON control plane (strictly validated; currently handles PLI & subscription updates)
+        try {
+          const msg = JSON.parse(data.toString('utf8'));
+          const msgKind = msg?.type ?? msg?.kind;
+          if (msgKind === 'pli') {
+            // Enforce strict CID session isolation if a cid field is supplied
+            if (typeof msg?.cid === 'string' && msg.cid.toLowerCase() !== boundSession.cid) {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'pli-ack',
+                    kind: 'pli-ack',
+                    contractVersion: CONTRACT_VERSION,
+                    ok: false,
+                    status: 403,
+                    error: 'CID session isolation violation',
+                  })
+                );
+              }
+              return;
+            }
+            const streamId = Number(msg?.streamId);
+            const outcome = handleAuthorizedPli(
+              boundSession,
+              streamId,
+              msg?.reason,
+              msg?.requestedAtMs,
+              ws,
+              {
+                missingBaseSeq:
+                  typeof msg?.missingBaseSeq === 'number' ? msg.missingBaseSeq : undefined,
+                lastGoodSeq: typeof msg?.lastGoodSeq === 'number' ? msg.lastGoodSeq : undefined,
+              }
+            );
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: 'pli-ack',
+                  kind: 'pli-ack',
+                  contractVersion: CONTRACT_VERSION,
+                  ok: outcome.ok,
+                  status: outcome.status,
+                  streamId,
+                  error: outcome.error,
+                  retryAfterMs: outcome.retryAfterMs,
+                  forwardedCount: outcome.forwardedCount ?? 0,
+                  replayedPinnedKeyframe: Boolean(outcome.pinnedKeyframe),
+                })
+              );
+            }
+          } else if (msgKind === 'subscribe' && Array.isArray(msg?.subscribeStreams)) {
+            const validIds = msg.subscribeStreams
+              .map((v: unknown) => Number(v))
+              .filter((id: number) => isReservedSemanticStreamId(id));
+            const existingMeta = boundSession.socketMeta.get(ws);
+            if (existingMeta) {
+              existingMeta.subscribeStreams = new Set(validIds);
+            }
+            for (const sid of validIds) {
+              const stream = boundSession.streams.get(sid);
+              if (stream?.kind === 'semantic-stream' && stream.latestKeyframe && ws.readyState === WebSocket.OPEN) {
+                ws.send(
+                  JSON.stringify(
+                    buildSemanticFrameBroadcast(
+                      stream.streamId,
+                      stream.latestKeyframe.seq,
+                      stream.latestKeyframe.bytes,
+                      stream.latestKeyframe.magic,
+                      stream.latestKeyframe.pathSlot,
+                      stream.latestKeyframe.fecRecovered,
+                      stream.latestKeyframe.receivedAtMs,
+                      true
+                    )
+                  )
+                );
+              }
+            }
+          }
+        } catch {
+          // Ignore malformed post-auth control JSON
+        }
+        return;
+      }
+
       const buf = Buffer.isBuffer(data)
         ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
         : new Uint8Array(data as ArrayBuffer);
@@ -1108,7 +1845,9 @@ async function startServer() {
       if (boundSession) {
         const slotSet = boundSession.sockets.get(boundPathSlot);
         slotSet?.delete(ws);
+        boundSession.socketMeta.delete(ws);
         boundSession.pathStats[boundPathSlot].wsConnected = (slotSet?.size ?? 0) > 0;
+        broadcastSessionTelemetry(boundSession, false);
       }
     });
   });
@@ -1232,7 +1971,7 @@ async function startServer() {
     res.json(result);
   });
 
-  // 5. Initialize a real bonded file or audio stream transfer
+  // 5. Initialize a real bonded file, audio, or persistent semantic stream (Contract v1.1.0)
   app.post('/api/strata/stream/init', jsonParser, (req, res) => {
     const session = authenticateRequest(req);
     if (!session) {
@@ -1241,16 +1980,66 @@ async function startServer() {
     }
 
     const streamId = Number(req.body?.streamId);
-    const expectedChunks = Number(req.body?.expectedChunks);
-    const expectedBytes = Number(req.body?.expectedBytes);
-    const kind = req.body?.kind === 'audio' ? 'audio' : 'file';
-    const fileName = sanitizeFileName(String(req.body?.fileName || 'payload.bin'));
+    const requestedKind = req.body?.kind;
+    const isSemantic = requestedKind === 'semantic-stream';
+    const expectedChunks = req.body?.expectedChunks === undefined ? 0 : Number(req.body?.expectedChunks);
+    const expectedBytes = req.body?.expectedBytes === undefined ? 0 : Number(req.body?.expectedBytes);
+    const fileName = sanitizeFileName(
+      String(req.body?.fileName || (isSemantic ? `semantic-${streamId}.sl` : 'payload.bin'))
+    );
     const mimeType = String(req.body?.mimeType || 'application/octet-stream').slice(0, 80);
     const clientSha256 = String(req.body?.clientSha256 || '').toLowerCase();
 
+    if (isSemantic) {
+      if (
+        !isReservedSemanticStreamId(streamId) ||
+        !Number.isInteger(expectedChunks) ||
+        expectedChunks !== 0 ||
+        !Number.isFinite(expectedBytes) ||
+        expectedBytes !== 0
+      ) {
+        res.status(400).json({
+          error:
+            'semantic-stream requires reserved streamId in 2..9 with expectedChunks=0 and expectedBytes=0',
+        });
+        return;
+      }
+
+      const stream = getOrCreateStream(session, streamId);
+      stream.kind = 'semantic-stream';
+      stream.fileName = fileName;
+      stream.mimeType = mimeType;
+      stream.expectedChunks = 0;
+      stream.expectedBytes = 0;
+      stream.clientSha256 = '';
+      stream.chunks.clear();
+      stream.semanticMeta.clear();
+      stream.semanticBytesInWindow = 0;
+      stream.latestKeyframe = null;
+      stream.fecBlocks.clear();
+      stream.finalizedBuffer = null;
+      stream.serverSha256 = null;
+      stream.verified = null;
+
+      res.json({
+        ok: true,
+        contractVersion: CONTRACT_VERSION,
+        kind: 'semantic-stream',
+        streamId,
+        fileName,
+        expectedChunks: 0,
+        expectedBytes: 0,
+        maxWindowFrames: SEMANTIC_WINDOW_MAX_FRAMES,
+        maxWindowBytes: SEMANTIC_WINDOW_MAX_BYTES,
+      });
+      return;
+    }
+
+    const kind: 'audio' | 'file' = requestedKind === 'audio' ? 'audio' : 'file';
+
     if (
       !Number.isInteger(streamId) ||
-      streamId < 2 ||
+      streamId < BULK_STREAM_ID_MIN ||
       !Number.isInteger(expectedChunks) ||
       expectedChunks < 1 ||
       expectedChunks > MAX_CHUNKS_PER_STREAM ||
@@ -1258,7 +2047,10 @@ async function startServer() {
       expectedBytes < 1 ||
       expectedBytes > MAX_TRANSFER_BYTES
     ) {
-      res.status(400).json({ error: 'Invalid stream metadata or exceeds 12 MB cap' });
+      res.status(400).json({
+        error:
+          'Invalid stream metadata: file/audio requires streamId >= 10 (streams 2..9 are reserved for semantic-stream) and <= 12 MB / 1200 chunks',
+      });
       return;
     }
 
@@ -1275,7 +2067,116 @@ async function startServer() {
     stream.serverSha256 = null;
     stream.verified = null;
 
-    res.json({ ok: true, streamId, fileName, expectedChunks, expectedBytes });
+    res.json({ ok: true, kind, streamId, fileName, expectedChunks, expectedBytes });
+  });
+
+  // 5b. Authenticated cursor pull fallback for persistent semantic streams (Contract v1.1.0)
+  app.get('/api/strata/stream/:streamId/frames', (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    const streamId = Number(req.params.streamId);
+    if (!isReservedSemanticStreamId(streamId)) {
+      res.status(400).json({ error: 'streamId must be in reserved semantic range 2..9' });
+      return;
+    }
+    const afterSeqRaw = req.query.afterSeq;
+    const afterSeq =
+      afterSeqRaw !== undefined && afterSeqRaw !== '' ? Number(afterSeqRaw) : -1;
+    if (!Number.isFinite(afterSeq)) {
+      res.status(400).json({ error: 'Invalid afterSeq cursor' });
+      return;
+    }
+
+    const stream = session.streams.get(streamId);
+    if (!stream || stream.kind !== 'semantic-stream') {
+      res.status(404).json({ error: 'Semantic stream not initialized' });
+      return;
+    }
+
+    const frames: SemanticFrameBroadcast[] = [];
+    for (const [seq, bytes] of stream.chunks.entries()) {
+      if (seq <= afterSeq) continue;
+      const meta = stream.semanticMeta.get(seq);
+      frames.push(
+        buildSemanticFrameBroadcast(
+          streamId,
+          seq,
+          bytes,
+          meta?.magic ?? detectSemanticMagic(bytes) ?? 'RAW',
+          meta?.pathSlot ?? 0,
+          meta?.fecRecovered ?? false,
+          meta?.receivedAtMs ?? stream.createdAt,
+          false
+        )
+      );
+    }
+
+    const pinnedKeyframe = stream.latestKeyframe
+      ? buildSemanticFrameBroadcast(
+          streamId,
+          stream.latestKeyframe.seq,
+          stream.latestKeyframe.bytes,
+          stream.latestKeyframe.magic,
+          stream.latestKeyframe.pathSlot,
+          stream.latestKeyframe.fecRecovered,
+          stream.latestKeyframe.receivedAtMs,
+          true
+        )
+      : null;
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      contractVersion: CONTRACT_VERSION,
+      streamId,
+      windowSize: stream.chunks.size,
+      windowBytes: stream.semanticBytesInWindow,
+      fecBlocksActive: stream.fecBlocks.size,
+      pinnedKeyframe,
+      frames,
+    });
+  });
+
+  // 5c. Authenticated HTTP PLI (Picture Loss Indication) request with 500 ms rate limiting
+  app.post('/api/strata/stream/:streamId/pli', jsonParser, (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    const streamId = Number(req.params.streamId);
+    const outcome = handleAuthorizedPli(
+      session,
+      streamId,
+      req.body?.reason,
+      req.body?.requestedAtMs,
+      null,
+      {
+        missingBaseSeq:
+          typeof req.body?.missingBaseSeq === 'number' ? req.body.missingBaseSeq : undefined,
+        lastGoodSeq: typeof req.body?.lastGoodSeq === 'number' ? req.body.lastGoodSeq : undefined,
+      }
+    );
+    if (!outcome.ok) {
+      res.status(outcome.status).json({
+        ok: false,
+        contractVersion: CONTRACT_VERSION,
+        error: outcome.error,
+        retryAfterMs: outcome.retryAfterMs,
+      });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      contractVersion: CONTRACT_VERSION,
+      streamId,
+      forwardedCount: outcome.forwardedCount ?? 0,
+      pinnedKeyframe: outcome.pinnedKeyframe ?? null,
+    });
   });
 
   // 6. Finalize & cryptographically verify real reassembled payload on server
@@ -1406,12 +2307,11 @@ async function startServer() {
       }
     }
 
-    const activePathCount = [0, 1, 2].filter(
-      (slot) => Date.now() - (session.pathStats[slot]?.lastSeenAt || 0) < 30_000
-    ).length;
+    const telemetry = computeSessionTelemetry(session);
 
     res.setHeader('Cache-Control', 'no-store');
     res.json({
+      contractVersion: CONTRACT_VERSION,
       nodeVersion: process.version,
       platform: process.platform,
       arch: process.arch,
@@ -1429,7 +2329,12 @@ async function startServer() {
       udpIngressPort: activeUdpPort,
       udpActive,
       aeadCipher: 'AES-256-GCM (ECDH P-384 + ECDSA P-384 + HKDF-SHA-384)',
-      recommendedQuantizationBits: computeRecommendedQuantBits(Math.max(1, activePathCount)),
+      mode: telemetry.mode,
+      estimatedLossPct: telemetry.estimatedLossPct,
+      rttMs: telemetry.rttMs,
+      throughputKbps: telemetry.throughputKbps,
+      activePaths: telemetry.activePaths,
+      recommendedQuantizationBits: telemetry.recommendedQuantizationBits,
       networkInterfaces,
       registeredTransports: [
         'WebSocket Binary /ws/strata (Path 0 & Path 2)',
@@ -1847,8 +2752,8 @@ async function startServer() {
       };
 
       let fecRecoveredCount = 0;
-      let quantBefore = 12;
-      let quantAfter = 12;
+      let quantBefore: CanonicalQuantBits = 16;
+      let quantAfter: CanonicalQuantBits = 16;
       let globalSeq = 0;
 
       for (let blockId = 0; blockId < Math.ceil(totalChunks / fecK); blockId++) {
@@ -1862,16 +2767,16 @@ async function startServer() {
           logEvent(
             'RF Jamming',
             '5G NR (Slot 0)',
-            'Total RF blackout on 5G Link 0 — 0 ms session drop; failing over to LEO SATCOM + Tactical Radio; SemantLink drops 12-bit → 8-bit',
+            'Simulated RF blackout on 5G Link 0 — zero-FEC-buffering-delay failover onto LEO SATCOM + Tactical Radio; SemantLink drops 16-bit → 8-bit',
             'degraded'
           );
         } else if (blockId === 1 && scenario === 'satcom-handoff') {
           linkStats.slot0_5g.jammed = true;
-          quantAfter = 10;
+          quantAfter = 12;
           logEvent(
             '5G → SATCOM Handoff',
             'LEO SATCOM (Slot 1)',
-            '5G coverage lost mid-transfer; 64-bit CID migrated seamlessly to high-latency LEO SATCOM (145 ms RTT)',
+            '5G coverage lost mid-transfer; 64-bit CID migrated onto high-latency LEO SATCOM (145 ms RTT); SemantLink adapts 16-bit → 12-bit',
             'degraded'
           );
         }
@@ -3746,19 +4651,21 @@ async function startServer() {
   });
 
   // Mount Vite dev middleware in development or serve built dist/ in production
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+  if (enableVite) {
+    if (process.env.NODE_ENV !== 'production') {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(__dirname, 'dist');
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
   }
 
   // Real Authenticated UDP4 Dual-Link Bonding Ingress (Native Rust/Linux + Android)
@@ -3845,10 +4752,8 @@ async function startServer() {
     const result = ingestBinaryFrame(session, verified.frame, null, rinfo.address);
     if (!result.ok) return;
 
-    const activePaths = [0, 1, 2].filter(
-      (slot) => Date.now() - (session.pathStats[slot]?.lastSeenAt || 0) < 30_000
-    ).length;
-    const recQuantBits = computeRecommendedQuantBits(Math.max(1, activePaths));
+    const telemetry = computeSessionTelemetry(session);
+    const recQuantBits = telemetry.recommendedQuantizationBits;
 
     const ackPayload = new Uint8Array(5);
     const ackView = new DataView(ackPayload.buffer);
@@ -3879,19 +4784,80 @@ async function startServer() {
     udpServer.send(signedAck, rinfo.port, rinfo.address);
   });
 
-  udpServer.on('listening', () => {
-    udpActive = true;
-    activeUdpPort = udpServer.address().port;
-    console.log(`Strata Authenticated UDP Dual-Link Ingress listening on udp://0.0.0.0:${activeUdpPort}`);
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    udpServer.once('listening', () => {
+      udpActive = true;
+      activeUdpPort = udpServer.address().port;
+      console.log(`Strata Authenticated UDP Dual-Link Ingress listening on udp://0.0.0.0:${activeUdpPort}`);
+      done();
+    });
+    udpServer.once('error', () => {
+      done();
+    });
+    udpServer.bind(bindUdpPort, '0.0.0.0');
   });
-  udpServer.bind(UDP_PORT, '0.0.0.0');
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Strata Edge Bonding Concentrator listening on http://0.0.0.0:${PORT}`);
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(bindPort, '0.0.0.0', () => {
+      const addr = server.address();
+      const actualPort = typeof addr === 'object' && addr ? addr.port : bindPort;
+      console.log(`Strata Edge Bonding Concentrator listening on http://0.0.0.0:${actualPort}`);
+      resolve();
+    });
   });
+
+  const actualAddr = server.address();
+  const actualPort = typeof actualAddr === 'object' && actualAddr ? actualAddr.port : bindPort;
+
+  const close = async () => {
+    for (const s of sessions.values()) {
+      cleanupSessionTimers(s);
+      for (const set of s.sockets.values()) {
+        for (const ws of set) {
+          try {
+            ws.close(1001, 'Server shutdown');
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    try {
+      udpServer.close();
+    } catch {
+      // ignore
+    }
+    activeUdpSocketRef = null;
+    udpActive = false;
+  };
+
+  return {
+    server,
+    udpServer,
+    port: actualPort,
+    udpPort: activeUdpPort,
+    close,
+  };
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start Strata Edge Bonding Concentrator:', err);
-  process.exit(1);
-});
+const isMainEntry =
+  process.env.STRATA_NO_AUTOSTART !== '1' &&
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === __filename;
+
+if (isMainEntry) {
+  startServer().catch((err) => {
+    console.error('Failed to start Strata Edge Bonding Concentrator:', err);
+    process.exit(1);
+  });
+}

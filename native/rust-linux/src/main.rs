@@ -272,7 +272,7 @@ async fn main() {
                 &tok,
                 &data,
                 &SendBondedOptions {
-                    stream_id: 1,
+                    stream_id: 10,
                     fec_k,
                     mirror,
                     encrypt_aead: encrypt,
@@ -337,10 +337,10 @@ async fn main() {
                 &tok,
                 &payload,
                 &SendBondedOptions {
-                    stream_id: 42,
+                    stream_id: 2,
                     fec_k: 2,
                     mirror: true,
-                    encrypt_aead: true,
+                    encrypt_aead: false,
                     drop_first_shard_per_block: false,
                     jam_link0_after_block: None,
                     satcom_delay_ms: 0,

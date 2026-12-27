@@ -220,7 +220,7 @@ export default function App() {
           <PhoneHandoffView client={clientRef.current} snapshot={snapshot} />
         )}
 
-        {tab === 'native' && <NativeKitView snapshot={snapshot} />}
+        {tab === 'native' && <NativeKitView client={clientRef.current} snapshot={snapshot} />}
 
         {tab === 'fleet' && <FleetBillingView snapshot={snapshot} />}
       </main>

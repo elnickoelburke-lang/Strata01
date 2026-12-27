@@ -51,6 +51,7 @@ class StrataP384Session(
     private val rng = SecureRandom()
     private val identityKeyPair: KeyPair = generateP384KeyPair()
     private val identityPubPem: String = encodeSpkiPem(identityKeyPair.public)
+
     @Volatile
     private var serverIdentityKey: PublicKey? = null
 
@@ -63,6 +64,13 @@ class StrataP384Session(
 
     @Volatile
     private var previousExpiresAtMs: Long = 0L
+
+    fun reset() {
+        currentKeys = null
+        previousKeys = null
+        previousExpiresAtMs = 0L
+        serverIdentityKey = null
+    }
 
     fun needsRotation(): Boolean {
         val cur = currentKeys ?: return true
@@ -103,6 +111,7 @@ class StrataP384Session(
         cidBytes: ByteArray,
         token: String,
         isRotation: Boolean,
+        connectionFactory: ((URL) -> HttpURLConnection)? = null,
     ): EpochKeys = withContext(Dispatchers.IO) {
         val nextEpoch = if (isRotation) {
             (currentKeys?.epoch ?: throw IllegalStateException("Must handshake before rotating")) + 1
@@ -134,11 +143,11 @@ class StrataP384Session(
             put("signatureB64", sigB64)
         }
 
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = (connectionFactory?.invoke(url) ?: (url.openConnection() as HttpURLConnection)).apply {
             requestMethod = "POST"
             doOutput = true
-            connectTimeout = 5000
-            readTimeout = 5000
+            connectTimeout = 8000
+            readTimeout = 8000
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("x-strata-cid", cidHex)
             setRequestProperty("Authorization", "Bearer $token")
@@ -169,7 +178,6 @@ class StrataP384Session(
         }.verify(Base64.decode(serverSigB64, Base64.DEFAULT))
         require(serverSigOk) { "Concentrator ECDSA P-384 signature verification failed" }
 
-        // Local 48-byte ECDH P-384 shared secret (never crosses the wire)
         val serverEphKey = decodeSpkiPem(serverEphPem)
         val sharedSecret = KeyAgreement.getInstance("ECDH").apply {
             init(clientEph.private)

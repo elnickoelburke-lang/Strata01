@@ -45,6 +45,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Run Android JVM unit tests (STRA v1, XOR-FEC, Contract v1.1.0)
+        working-directory: android
+        run: gradle testDebugUnitTest
       - name: Assemble debug APK
         working-directory: android
         run: gradle assembleDebug

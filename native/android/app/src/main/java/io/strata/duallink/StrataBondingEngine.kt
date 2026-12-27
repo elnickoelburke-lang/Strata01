@@ -12,6 +12,7 @@ import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -19,14 +20,15 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * Supports BOTH:
  * 1. Dual-Radio HTTPS Bonding (`/api/strata/probe/:slot` + `/api/strata/ingest/:slot`) pinned to
- *    physical Wi-Fi (`Slot 0`) and 5G/LTE (`Slot 1`) via `Network.openConnection(url)` — works
- *    directly against Cloud Run / AI Studio Shared App URLs with zero VPS required.
+ *    physical Wi-Fi (`Slot 0`), 5G/LTE (`Slot 1`), and Satellite NTN (`Slot 2`) via `Network.openConnection(url)`.
  * 2. Direct Authenticated UDP Dual-Link Ingress (`:3001`) via `Network.bindSocket(socket)` for
  *    Linux/VPS gateways and two-way `VpnService` TUN tunnels.
+ * 3. Shared session synchronization with Strata01's TypeScript client so the native component
+ *    and web app share a single 64-bit CID + Bearer token with zero competing sessions.
  */
 class StrataBondingEngine(
     private val radioManager: DualRadioManager,
-    private val vpnService: VpnService? = null,
+    @Volatile var vpnService: VpnService? = null,
 ) {
     data class SessionCredentials(
         val cidHex: String,
@@ -53,10 +55,14 @@ class StrataBondingEngine(
         val fecRecovered: Int = 0,
         val p384Epoch: Int? = null,
         val p384KeyFp: String? = null,
+        val streamId: Int? = null,
+        val chunkIdx: Int? = null,
     )
 
     private val seqCounter = AtomicInteger(0)
     private val streamCounter = AtomicInteger(50)
+    private val semanticSeqByStream = ConcurrentHashMap<Int, AtomicInteger>()
+    private val initializedSemanticStreams = ConcurrentHashMap.newKeySet<Int>()
     val p384 = StrataP384Session(deviceId = "android-strata-phone")
 
     @Volatile
@@ -65,6 +71,33 @@ class StrataBondingEngine(
 
     fun clearSession() {
         session = null
+        initializedSemanticStreams.clear()
+        semanticSeqByStream.clear()
+        p384.reset()
+    }
+
+    /**
+     * Attaches an already-authenticated Strata01 CID + Bearer token from the TypeScript client
+     * so native physical-radio transport shares the exact same session without creating duplicates.
+     */
+    fun attachExternalSession(cidHex: String, token: String): SessionCredentials {
+        val cleanCid = cidHex.trim().lowercase()
+        val cidBytes = StrataWire.parseCidHex(cleanCid)
+        val existing = session
+        if (existing != null && existing.cidHex == cleanCid && existing.token == token) {
+            return existing
+        }
+        initializedSemanticStreams.clear()
+        semanticSeqByStream.clear()
+        p384.reset()
+        val creds = SessionCredentials(
+            cidHex = cleanCid,
+            cidBytes = cidBytes,
+            token = token,
+            aesKey = StrataWire.deriveAes256GcmKey(token, cidBytes),
+        )
+        session = creds
+        return creds
     }
 
     private fun readJsonResponse(conn: HttpURLConnection, label: String): JSONObject {
@@ -96,15 +129,7 @@ class StrataBondingEngine(
         val json = readJsonResponse(conn, "Session bootstrap")
         val cidHex = json.getString("cid")
         val token = json.getString("token")
-        val cidBytes = StrataWire.parseCidHex(cidHex)
-        val creds = SessionCredentials(
-            cidHex = cidHex,
-            cidBytes = cidBytes,
-            token = token,
-            aesKey = StrataWire.deriveAes256GcmKey(token, cidBytes),
-        )
-        session = creds
-        creds
+        attachExternalSession(cidHex, token)
     }
 
     /**
@@ -114,12 +139,14 @@ class StrataBondingEngine(
     suspend fun probeRadiosAndHandshakeHttps(httpBaseUrl: String): Pair<List<RadioProbeResult>, StrataP384Session.EpochKeys> =
         withContext(Dispatchers.IO) {
             val creds = session ?: bootstrapSession(httpBaseUrl)
+            val preferredSlot = radioManager.activeSlots().firstOrNull() ?: 0
             val epochKeys = p384.currentKeys ?: p384.handshakeOrRotate(
                 httpBaseUrl = httpBaseUrl,
                 cidHex = creds.cidHex,
                 cidBytes = creds.cidBytes,
                 token = creds.token,
                 isRotation = false,
+                connectionFactory = { u -> radioManager.openPinnedHttpConnection(preferredSlot, u) },
             )
 
             val slots = radioManager.activeSlots().ifEmpty { listOf(0) }
@@ -148,6 +175,153 @@ class StrataBondingEngine(
         }
 
     /**
+     * Ensures a persistent SemantLink v2 `kind: "semantic-stream"` exists on the concentrator
+     * for reserved stream IDs `2..9` (Contract v1.1.0).
+     */
+    suspend fun initSemanticStreamOverHttps(
+        httpBaseUrl: String,
+        streamId: Int = StrataWire.DEFAULT_SEMANTIC_STREAM_ID,
+    ): Boolean = withContext(Dispatchers.IO) {
+        require(StrataWire.isReservedSemanticStreamId(streamId)) {
+            "Semantic streamId must be in reserved range ${StrataWire.SEMANTIC_STREAM_ID_MIN}..${StrataWire.SEMANTIC_STREAM_ID_MAX}"
+        }
+        if (initializedSemanticStreams.contains(streamId)) return@withContext true
+        val creds = session ?: bootstrapSession(httpBaseUrl)
+        val slot = radioManager.activeSlots().firstOrNull() ?: 0
+        val initUrl = URL("${httpBaseUrl.trimEnd('/')}/api/strata/stream/init")
+        val initBody = JSONObject().apply {
+            put("streamId", streamId)
+            put("kind", "semantic-stream")
+            put("fileName", "semantlink-stream-$streamId.bin")
+            put("mimeType", "application/octet-stream")
+            put("expectedChunks", 0)
+            put("expectedBytes", 0)
+            put("clientSha256", "")
+        }
+        val conn = radioManager.openPinnedHttpConnection(slot, initUrl).apply {
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("x-strata-cid", creds.cidHex)
+            setRequestProperty("Authorization", "Bearer ${creds.token}")
+        }
+        conn.outputStream.use { it.write(initBody.toString().toByteArray(Charsets.UTF_8)) }
+        readJsonResponse(conn, "Semantic stream init")
+        initializedSemanticStreams.add(streamId)
+        true
+    }
+
+    /**
+     * Sends a single genuine SemantLink v2 binary frame (`SL`, `SD`, `SA`, or 32-byte E2EE `SE` v1)
+     * across physical Wi-Fi + 5G + Satellite NTN pinned HTTPS paths on reserved stream IDs `2..9`.
+     * Never double-encrypts `SE` v1 frames.
+     */
+    suspend fun sendSemanticFrameOverHttps(
+        httpBaseUrl: String,
+        payload: ByteArray,
+        streamId: Int = StrataWire.DEFAULT_SEMANTIC_STREAM_ID,
+        forceKeyframeFlag: Boolean = false,
+    ): DispatchSummary = withContext(Dispatchers.IO) {
+        require(StrataWire.isReservedSemanticStreamId(streamId)) {
+            "Semantic streamId must be in reserved range ${StrataWire.SEMANTIC_STREAM_ID_MIN}..${StrataWire.SEMANTIC_STREAM_ID_MAX}"
+        }
+        val creds = session ?: bootstrapSession(httpBaseUrl)
+        initSemanticStreamOverHttps(httpBaseUrl, streamId)
+
+        val base = httpBaseUrl.trimEnd('/')
+        val magic = StrataWire.detectSemantLinkMagic(payload)
+        val isKeyframe = forceKeyframeFlag || magic == "SL"
+        val shouldMirror = magic == "SL" || magic == "SA" || magic == "SE" || isKeyframe
+        val slots = radioManager.activeSlots().ifEmpty { listOf(0) }
+        val chunkIdx = semanticSeqByStream.computeIfAbsent(streamId) { AtomicInteger(0) }.getAndIncrement()
+        val flags = (if (isKeyframe) 0x04 else 0x00).toByte()
+        val targetSlots = if (shouldMirror && slots.size >= 2) slots else listOf(slots[chunkIdx % slots.size])
+
+        val jobs = targetSlots.mapIndexed { copyIdx, slot ->
+            async(Dispatchers.IO) {
+                val frameType = if (copyIdx == 0) StrataWire.FRAME_DATA else StrataWire.FRAME_MIRROR_DUP
+                val hdr = StrataWire.FrameHeader(
+                    frameType = frameType,
+                    pathSlot = slot.toByte(),
+                    flags = flags,
+                    cid = creds.cidBytes,
+                    streamId = streamId,
+                    globalSeq = chunkIdx,
+                    blockId = 0,
+                    fecK = 0,
+                    shardIndex = 0,
+                    originalLen = payload.size,
+                )
+                val frameBytes = StrataWire.encodeFrame(hdr, payload)
+                val ingestUrl = URL("$base/api/strata/ingest/$slot")
+                val t0 = System.nanoTime()
+                val conn = radioManager.openPinnedHttpConnection(slot, ingestUrl).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/octet-stream")
+                    setRequestProperty("x-strata-cid", creds.cidHex)
+                    setRequestProperty("Authorization", "Bearer ${creds.token}")
+                }
+                conn.outputStream.use { it.write(frameBytes) }
+                val ack = readJsonResponse(conn, "Semantic ingest slot $slot")
+                radioManager.updateRtt(slot, (System.nanoTime() - t0) / 1_000_000.0)
+                Pair(slot, ack)
+            }
+        }
+
+        var framesSent = 0
+        var acksReceived = 0
+        val usedSlots = linkedSetOf<Int>()
+        for ((slot, ack) in jobs.awaitAll()) {
+            framesSent++
+            usedSlots.add(slot)
+            if (ack.optBoolean("ok", false)) acksReceived++
+        }
+
+        DispatchSummary(
+            transport = "HTTPS Dual-Radio Semantic",
+            framesSent = framesSent,
+            acksReceived = acksReceived,
+            pathsUsed = usedSlots.toList().sorted(),
+            semantLinkKind = magic,
+            recommendedQuantBits = StrataWire.computeRecommendedQuantBits(usedSlots.size),
+            p384Epoch = p384.currentKeys?.epoch,
+            p384KeyFp = p384.currentKeys?.keyFingerprint,
+            streamId = streamId,
+            chunkIdx = chunkIdx,
+        )
+    }
+
+    /**
+     * Dispatches a receiver-to-sender Picture Loss Indication (PLI) over pinned HTTPS.
+     */
+    suspend fun sendPliOverHttps(
+        httpBaseUrl: String,
+        streamId: Int = StrataWire.DEFAULT_SEMANTIC_STREAM_ID,
+        reason: String = "missing-keyframe",
+    ): Boolean = withContext(Dispatchers.IO) {
+        require(StrataWire.isReservedSemanticStreamId(streamId)) {
+            "Semantic streamId must be in reserved range ${StrataWire.SEMANTIC_STREAM_ID_MIN}..${StrataWire.SEMANTIC_STREAM_ID_MAX}"
+        }
+        val creds = session ?: bootstrapSession(httpBaseUrl)
+        val slot = radioManager.activeSlots().firstOrNull() ?: 0
+        val pliUrl = URL("${httpBaseUrl.trimEnd('/')}/api/strata/stream/$streamId/pli")
+        val body = JSONObject().apply {
+            put("reason", reason)
+        }
+        val conn = radioManager.openPinnedHttpConnection(slot, pliUrl).apply {
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("x-strata-cid", creds.cidHex)
+            setRequestProperty("Authorization", "Bearer ${creds.token}")
+        }
+        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+        val json = readJsonResponse(conn, "PLI request")
+        json.optBoolean("ok", false)
+    }
+
+    /**
      * Bonds a payload concurrently across physical Wi-Fi (Slot 0) and 5G/LTE (Slot 1) over pinned
      * HTTPS `/api/strata/ingest/:slot` connections — works straight against AI Studio / Cloud Run URLs!
      */
@@ -159,19 +333,29 @@ class StrataBondingEngine(
         dropFirstShardForFecProof: Boolean = false,
     ): DispatchSummary = withContext(Dispatchers.IO) {
         val creds = session ?: bootstrapSession(httpBaseUrl)
+        val preferredSlot = radioManager.activeSlots().firstOrNull() ?: 0
         val epochKeys = p384.currentKeys ?: p384.handshakeOrRotate(
             httpBaseUrl = httpBaseUrl,
             cidHex = creds.cidHex,
             cidBytes = creds.cidBytes,
             token = creds.token,
             isRotation = false,
+            connectionFactory = { u -> radioManager.openPinnedHttpConnection(preferredSlot, u) },
         )
 
         val base = httpBaseUrl.trimEnd('/')
-        val streamId = streamCounter.getAndIncrement()
         val semantLinkKind = StrataWire.detectSemantLinkMagic(payload)
-        val forceMirror = semantLinkKind != null
+        val isSeV1 = semantLinkKind == "SE"
+        val streamId = if (semantLinkKind != null) StrataWire.DEFAULT_SEMANTIC_STREAM_ID else streamCounter.getAndIncrement()
+        val isSemanticStream = StrataWire.isReservedSemanticStreamId(streamId)
+        val forceMirror = semantLinkKind != null || isSemanticStream
+        // Never double-encrypt or disable XOR-FEC when carrying SemantLink SE v1 E2EE frames.
+        val useTransportAead = encryptAes256Gcm && !isSeV1 && !isSemanticStream
         val slots = radioManager.activeSlots().ifEmpty { listOf(0) }
+
+        if (isSemanticStream) {
+            initSemanticStreamOverHttps(httpBaseUrl, streamId)
+        }
 
         val chunkSize = 1100
         val chunks = mutableListOf<ByteArray>()
@@ -183,8 +367,7 @@ class StrataBondingEngine(
             if (offset >= payload.size) break
         }
 
-        // For non-AEAD bonded XOR-FEC tests, register stream metadata so server verifies SHA-256!
-        val registerStream = !encryptAes256Gcm
+        val registerStream = !useTransportAead && !isSemanticStream
         if (registerStream) {
             val initUrl = URL("$base/api/strata/stream/init")
             val initBody = JSONObject().apply {
@@ -221,7 +404,6 @@ class StrataBondingEngine(
                 val isLast = (blockIdx == blocks.lastIndex && shard.shardIndex == encoded.dataShards.lastIndex)
                 val flags = (StrataWire.FLAG_FEC_ENABLED or if (isLast) StrataWire.FLAG_FIN else 0).toByte()
 
-                // Optional XOR-FEC proof: intentionally drop shard 0 of block 0 so server reconstructs it!
                 if (dropFirstShardForFecProof && registerStream && blockIdx == 0 && shard.shardIndex == 0 && encoded.k >= 2) {
                     continue
                 }
@@ -235,7 +417,7 @@ class StrataBondingEngine(
                 val jobs = targetSlots.mapIndexed { copyIdx, slot ->
                     async(Dispatchers.IO) {
                         val frameType = if (copyIdx == 0) StrataWire.FRAME_DATA else StrataWire.FRAME_MIRROR_DUP
-                        val wireBody = if (encryptAes256Gcm) {
+                        val wireBody = if (useTransportAead) {
                             StrataWire.encryptAes256Gcm(
                                 key = epochKeys.aeadKey,
                                 cid = creds.cidBytes,
@@ -289,7 +471,7 @@ class StrataBondingEngine(
                 }
             }
 
-            if (encoded.k >= 2 && !encryptAes256Gcm) {
+            if (encoded.k >= 2 && !useTransportAead) {
                 val paritySlot = slots.last()
                 val parityHdr = StrataWire.FrameHeader(
                     frameType = StrataWire.FRAME_FEC_PARITY,
@@ -347,11 +529,12 @@ class StrataBondingEngine(
             acksReceived = acksReceived,
             pathsUsed = usedSlots.toList().sorted(),
             semantLinkKind = semantLinkKind,
-            recommendedQuantBits = if (usedSlots.size >= 2) 12 else 8,
+            recommendedQuantBits = StrataWire.computeRecommendedQuantBits(usedSlots.size),
             serverVerified = serverVerified,
             fecRecovered = fecRecovered,
             p384Epoch = epochKeys.epoch,
             p384KeyFp = epochKeys.keyFingerprint,
+            streamId = streamId,
         )
     }
 
@@ -370,7 +553,10 @@ class StrataBondingEngine(
         val creds = session ?: throw IllegalStateException("Call bootstrapSession() first")
         val remoteAddr = InetAddress.getByName(udpHost)
         val semantLinkKind = StrataWire.detectSemantLinkMagic(payload)
-        val forceMirror = semantLinkKind != null
+        val isSeV1 = semantLinkKind == "SE"
+        val isSemanticStream = StrataWire.isReservedSemanticStreamId(streamId)
+        val forceMirror = semantLinkKind != null || isSemanticStream
+        val useTransportAead = encryptAes256Gcm && !isSeV1 && !isSemanticStream
 
         val activeSlots = radioManager.activeSlots()
         val sockets: List<Pair<Int, DatagramSocket>> = if (activeSlots.isNotEmpty()) {
@@ -398,7 +584,7 @@ class StrataBondingEngine(
         var framesSent = 0
         var acksReceived = 0
         val usedSlots = linkedSetOf<Int>()
-        var lastRecQuantBits = if (sockets.size >= 2) 12 else 8
+        var lastRecQuantBits = StrataWire.computeRecommendedQuantBits(sockets.size)
 
         try {
             val blocks = chunks.chunked(fecK.coerceIn(2, 16))
@@ -417,7 +603,7 @@ class StrataBondingEngine(
 
                     targets.forEachIndexed { copyIdx, (slot, sock) ->
                         val frameType = if (copyIdx == 0) StrataWire.FRAME_DATA else StrataWire.FRAME_MIRROR_DUP
-                        val wireBody = if (encryptAes256Gcm) {
+                        val wireBody = if (useTransportAead) {
                             StrataWire.encryptAes256Gcm(
                                 key = creds.aesKey,
                                 cid = creds.cidBytes,
@@ -460,14 +646,16 @@ class StrataBondingEngine(
                                 val rttMs = (System.nanoTime() - t0) / 1_000_000.0
                                 radioManager.updateRtt(slot, rttMs)
                                 if (decoded.second.size >= 5) {
-                                    lastRecQuantBits = decoded.second[4].toInt() and 0xFF
+                                    lastRecQuantBits = StrataWire.normalizeQuantBits(
+                                        decoded.second[4].toInt() and 0xFF
+                                    )
                                 }
                             }
                         }
                     }
                 }
 
-                if (encoded.k >= 2 && !encryptAes256Gcm) {
+                if (encoded.k >= 2 && !useTransportAead) {
                     val (paritySlot, paritySock) = sockets.last()
                     val parityHdr = StrataWire.FrameHeader(
                         frameType = StrataWire.FRAME_FEC_PARITY,
@@ -503,6 +691,7 @@ class StrataBondingEngine(
             pathsUsed = usedSlots.toList().sorted(),
             semantLinkKind = semantLinkKind,
             recommendedQuantBits = lastRecQuantBits,
+            streamId = streamId,
         )
     }
 

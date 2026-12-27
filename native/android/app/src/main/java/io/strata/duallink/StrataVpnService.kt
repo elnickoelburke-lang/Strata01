@@ -1,7 +1,12 @@
 package io.strata.duallink
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.VpnService
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,13 +27,8 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * Full Two-Way Android `VpnService` TUN Tunnel (`10.88.0.2/24`, MTU 1380).
  *
- * - Performs mutual ECDSA P-384 + ephemeral ECDH P-384 handshake & automatic zero-drop key rotation.
- * - Outbound loop reads IPv4 packets from TUN, encrypts with Epoch `AES-256-GCM`, and mirrors/stripes
- *   across pinned Wi-Fi + 5G NR + Android 15 Satellite NTN sockets (`protect()` prevents routing loops).
- * - Inbound return-path listeners run concurrently on every pinned radio socket, verify HMAC-SHA-256
- *   against current or 30s-grace previous epoch keys, deduplicate mirrored packets, decrypt `AES-256-GCM`,
- *   and write decrypted return IPv4 packets directly back into Android's TUN interface.
- * - 10-second NAT keepalive heartbeats keep Carrier CGNAT / Starlink pinholes open across IP changes.
+ * Uses the single shared [StrataDualLinkController] so there are zero competing
+ * `DualRadioManager`, `StrataBondingEngine`, or `StrataP384Session` instances.
  */
 class StrataVpnService : VpnService() {
     companion object {
@@ -38,28 +38,78 @@ class StrataVpnService : VpnService() {
         const val EXTRA_UDP_HOST = "udp_host"
         const val EXTRA_UDP_PORT = "udp_port"
         const val TWO_WAY_TUN_STREAM_ID = 8800
+        private const val NOTIFICATION_CHANNEL_ID = "strata_duallink_vpn"
+        private const val NOTIFICATION_ID = 8802
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var tunInterface: ParcelFileDescriptor? = null
-    private var radioManager: DualRadioManager? = null
     private val pinnedSockets = ConcurrentHashMap<Int, DatagramSocket>()
     private val seenReturnSeqs = Collections.newSetFromMap(ConcurrentHashMap<Int, Boolean>())
     private val outSeq = AtomicInteger(1)
+    private lateinit var controller: StrataDualLinkController
+
+    override fun onCreate() {
+        super.onCreate()
+        controller = StrataDualLinkController.getInstance(this)
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             stopTunnel()
+            stopForegroundCompat()
             stopSelf()
             return START_NOT_STICKY
         }
 
-        val httpUrl = intent?.getStringExtra(EXTRA_HTTP_URL) ?: "http://10.0.2.2:3000"
-        val udpHost = intent?.getStringExtra(EXTRA_UDP_HOST) ?: "10.0.2.2"
-        val udpPort = intent?.getIntExtra(EXTRA_UDP_PORT, 3001) ?: 3001
+        val httpUrl = intent?.getStringExtra(EXTRA_HTTP_URL) ?: controller.httpBaseUrl
+        val udpHost = intent?.getStringExtra(EXTRA_UDP_HOST) ?: controller.udpHost
+        val udpPort = intent?.getIntExtra(EXTRA_UDP_PORT, controller.udpPort) ?: controller.udpPort
 
+        promoteToForeground()
         startTunnel(httpUrl, udpHost, udpPort)
         return START_STICKY
+    }
+
+    private fun promoteToForeground() {
+        val nm = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
+            val channel = NotificationChannel(
+                NOTIFICATION_CHANNEL_ID,
+                "Strata Dual-Link Tunnel",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "Active Wi-Fi + 5G + Satellite NTN bonded transport"
+            }
+            nm.createNotificationChannel(channel)
+        }
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, NOTIFICATION_CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        val notification = builder
+            .setContentTitle("Strata Dual-Link Active")
+            .setContentText("Multi-radio bonded tunnel running (10.88.0.2/24)")
+            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setOngoing(true)
+            .build()
+
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun stopForegroundCompat() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
     }
 
     private fun startTunnel(httpUrl: String, udpHost: String, udpPort: Int) {
@@ -71,35 +121,59 @@ class StrataVpnService : VpnService() {
             .addRoute("0.0.0.0", 0)
             .setMtu(1380)
 
-        val pfd = builder.establish() ?: return
+        val pfd = builder.establish()
+        if (pfd == null) {
+            controller.notifyVpnStateChanged("error", "Android VpnService.Builder.establish() returned null")
+            stopForegroundCompat()
+            stopSelf()
+            return
+        }
         tunInterface = pfd
 
-        val rm = DualRadioManager(this) { /* Radio availability monitored live */ }
-        rm.start()
-        radioManager = rm
+        controller.ensureRadioMonitoringStarted()
+        val rm = controller.radioManager
+        val bonding = controller.engine
+        bonding.vpnService = this
+        val p384 = bonding.p384
 
-        val bonding = StrataBondingEngine(rm, vpnService = this)
-        val p384 = StrataP384Session(deviceId = "android-vpn-node")
+        controller.notifyVpnStateChanged("active")
 
         scope.launch {
-            val creds = runCatching { bonding.bootstrapSession(httpUrl) }.getOrNull() ?: return@launch
+            val creds = runCatching { bonding.session ?: bonding.bootstrapSession(httpUrl) }
+                .onFailure { err ->
+                    controller.notifyVpnStateChanged("error", "Session bootstrap failed: ${err.message}")
+                }
+                .getOrNull() ?: return@launch
+
             runCatching {
-                p384.handshakeOrRotate(httpUrl, creds.cidHex, creds.cidBytes, creds.token, isRotation = false)
-            }.onFailure { return@launch }
+                if (p384.currentKeys == null) {
+                    val slot = rm.activeSlots().firstOrNull() ?: 0
+                    p384.handshakeOrRotate(
+                        httpBaseUrl = httpUrl,
+                        cidHex = creds.cidHex,
+                        cidBytes = creds.cidBytes,
+                        token = creds.token,
+                        isRotation = false,
+                        connectionFactory = { u -> rm.openPinnedHttpConnection(slot, u) },
+                    )
+                }
+            }.onFailure { err ->
+                controller.notifyVpnStateChanged("error", "P-384 handshake failed: ${err.message}")
+                return@launch
+            }
 
             val remoteAddr = InetAddress.getByName(udpHost)
             val tunIn = FileInputStream(pfd.fileDescriptor)
             val tunOut = FileOutputStream(pfd.fileDescriptor)
             val tunWriteLock = Any()
 
-            // Open long-lived protected UDP sockets on all live physical radios for two-way NAT traversal
             fun refreshPinnedSockets() {
                 val slots = rm.activeSlots().ifEmpty { listOf(0) }
                 for (slot in slots) {
                     if (!pinnedSockets.containsKey(slot)) {
                         val sock = rm.openPinnedUdpSocket(slot, this@StrataVpnService)
                             ?: DatagramSocket().apply { protect(this) }
-                        sock.soTimeout = 0 // blocking receive inside dedicated return-path coroutine
+                        sock.soTimeout = 0
                         pinnedSockets[slot] = sock
                         launchReturnReceiver(slot, sock, p384, creds.cidBytes, tunOut, tunWriteLock)
                     }
@@ -115,12 +189,14 @@ class StrataVpnService : VpnService() {
                     refreshPinnedSockets()
                     if (p384.needsRotation()) {
                         runCatching {
+                            val slot = rm.activeSlots().firstOrNull() ?: 0
                             p384.handshakeOrRotate(
-                                httpUrl,
-                                creds.cidHex,
-                                creds.cidBytes,
-                                creds.token,
+                                httpBaseUrl = httpUrl,
+                                cidHex = creds.cidHex,
+                                cidBytes = creds.cidBytes,
+                                token = creds.token,
                                 isRotation = true,
+                                connectionFactory = { u -> rm.openPinnedHttpConnection(slot, u) },
                             )
                         }
                     }
@@ -192,7 +268,6 @@ class StrataVpnService : VpnService() {
         }
     }
 
-    /** Coroutine per physical radio: receives return-path bonded UDP frames, deduplicates, decrypts, writes into TUN. */
     private fun launchReturnReceiver(
         slot: Int,
         sock: DatagramSocket,
@@ -243,8 +318,14 @@ class StrataVpnService : VpnService() {
         }
         pinnedSockets.clear()
         seenReturnSeqs.clear()
-        radioManager?.stop()
-        radioManager = null
+        if (::controller.isInitialized) {
+            if (controller.engine.vpnService === this) {
+                controller.engine.vpnService = null
+            }
+            if (controller.vpnState == "active") {
+                controller.notifyVpnStateChanged("inactive")
+            }
+        }
         runCatching { tunInterface?.close() }
         tunInterface = null
     }

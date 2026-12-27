@@ -8,6 +8,24 @@ import {
   SystemSelfModel,
 } from '../protocol/introspection';
 import { decodeStrataFrame, encodeStrataFrame, FrameType, PathSlot, STRATA_HEADER_SIZE } from '../protocol/wire';
+import {
+  CONTRACT_VERSION,
+  DEFAULT_SEMANTIC_STREAM_ID,
+  FLAG_SEMANTIC_KEYFRAME,
+  detectSemanticMagic,
+  isReservedSemanticStreamId,
+  requiresSemanticMirroring,
+  type CanonicalQuantBits,
+  type SemanticFrameBroadcast,
+  type SemanticMagic,
+  type StrataPliMessage,
+  type StrataTelemetryMessage,
+} from '../protocol/semanticContract';
+import {
+  NativeDualLinkBridge,
+  type NativeDualLinkState,
+  type SemantLinkConnectivityAdapter,
+} from './NativeDualLinkBridge';
 
 export type RealSchedulerMode = 'stripe_fec' | 'min_rtt_fec' | 'mirror_redundant';
 
@@ -73,7 +91,7 @@ export interface ServerSessionState {
   }>;
   streams: Array<{
     streamId: number;
-    kind: 'file' | 'audio' | 'datagram';
+    kind: 'file' | 'audio' | 'datagram' | 'semantic-stream';
     fileName: string;
     mimeType: string;
     expectedChunks: number;
@@ -87,7 +105,13 @@ export interface ServerSessionState {
     serverSha256: string | null;
     verified: boolean | null;
     downloadReady: boolean;
+    windowBytes?: number;
+    pinnedKeyframeSeq?: number | null;
+    fecBlocksActive?: number;
+    pliCount?: number;
   }>;
+  telemetry?: StrataTelemetryMessage;
+  recommendedQuantizationBits?: CanonicalQuantBits;
 }
 
 export interface TransferProgress {
@@ -127,6 +151,7 @@ export interface ClientSnapshot {
   serverState: ServerSessionState | null;
   selfModel: SystemSelfModel;
   brain: BrainStateSnapshot;
+  nativeDualLink: NativeDualLinkState;
   liveEvents: Array<{ id: number; at: number; kind: 'path' | 'fec' | 'net' | 'transfer' | 'autopilot'; text: string }>;
 }
 
@@ -146,7 +171,7 @@ async function sha256Hex(data: Uint8Array): Promise<string> {
     .join('');
 }
 
-function auditBrowserCapabilities(): BrowserCapabilityAudit {
+function auditBrowserCapabilities(nativeBridgeAvailable = false): BrowserCapabilityAudit {
   const hasWindow = typeof window !== 'undefined';
   const nav = typeof navigator !== 'undefined' ? (navigator as Navigator & { connection?: NavigatorConnectionLike }) : null;
   return {
@@ -157,7 +182,7 @@ function auditBrowserCapabilities(): BrowserCapabilityAudit {
       typeof MediaRecorder !== 'undefined' && Boolean(nav?.mediaDevices?.getUserMedia),
     webTransportQuic: hasWindow && typeof (window as unknown as Record<string, unknown>).WebTransport !== 'undefined',
     webRtcIce: typeof RTCPeerConnection !== 'undefined',
-    rawSocketNicPinning: false,
+    rawSocketNicPinning: nativeBridgeAvailable,
   };
 }
 
@@ -196,6 +221,13 @@ export class StrataTransportClient {
 
   private nextStreamId = 10;
   private datagramSeq = 0;
+  private semanticSeqByStream = new Map<number, number>();
+  private initializedSemanticStreams = new Set<number>();
+  private latestTelemetry: StrataTelemetryMessage | null = null;
+  private semanticFrameListeners = new Set<(frame: SemanticFrameBroadcast) => void>();
+  private telemetryListeners = new Set<(telemetry: StrataTelemetryMessage) => void>();
+  private pliListeners = new Set<(pli: StrataPliMessage) => void>();
+  private binaryFrameListeners = new Set<(raw: Uint8Array, slot: PathSlot) => void>();
   private eventId = 1;
   private roundRobinCursor = 0;
 
@@ -215,7 +247,10 @@ export class StrataTransportClient {
     lastChangedAt: null,
   };
 
-  private browserCapabilities: BrowserCapabilityAudit = auditBrowserCapabilities();
+  private nativeBridge = new NativeDualLinkBridge();
+  private nativeStateUnsub: (() => void) | null = null;
+  private nativeEventUnsub: (() => void) | null = null;
+  private browserCapabilities: BrowserCapabilityAudit = auditBrowserCapabilities(this.nativeBridge.isAvailable());
   private serverIntrospection: ServerIntrospection | null = null;
   private serverState: ServerSessionState | null = null;
   private liveEvents: ClientSnapshot['liveEvents'] = [];
@@ -228,6 +263,77 @@ export class StrataTransportClient {
   private handleOnlineBound = () => this.onNetworkChange('Interface came online — re-binding live subflows');
   private handleOfflineBound = () => this.onNetworkChange('Device offline detected — queuing outbound frames locally');
   private handleConnChangeBound = () => this.onNetworkChange('OS network radio/link change detected');
+
+  constructor() {
+    this.nativeStateUnsub = this.nativeBridge.subscribe((nativeState) => {
+      this.browserCapabilities = auditBrowserCapabilities(nativeState.available);
+      this.emit();
+    });
+    this.nativeEventUnsub = this.nativeBridge.onEvent((evt) => {
+      if (evt.type === 'permission_result') {
+        const perm = String(evt.payload.permission ?? 'native');
+        const granted = Boolean(evt.payload.granted);
+        this.logEvent(
+          'net',
+          granted
+            ? `Android native permission granted (${perm})`
+            : `Android native permission denied (${perm}) — safe fallback active`
+        );
+      } else if (evt.type === 'error') {
+        const code = String(evt.payload.code ?? 'NATIVE_ERROR');
+        const msg = String(evt.payload.message ?? 'Native dual-link error');
+        this.logEvent('net', `Native Dual-Link [${code}]: ${msg}`);
+      } else if (evt.type === 'radio_changed') {
+        const count = Number(evt.payload.activeRadioCount ?? 0);
+        this.logEvent('path', `Android physical radios updated (${count} active slot(s))`);
+      }
+    });
+  }
+
+  public getNativeDualLinkBridge(): NativeDualLinkBridge {
+    return this.nativeBridge;
+  }
+
+  public startNativeDualLink() {
+    const res = this.nativeBridge.startDualLink({
+      cid: this.cid || undefined,
+      token: this.token || undefined,
+    });
+    this.logEvent(
+      'net',
+      res.ok
+        ? 'Started integrated Android Native Dual-Link radio bonding'
+        : `Native Dual-Link unavailable: ${res.error ?? 'not hosted in Android container'}`
+    );
+    return res;
+  }
+
+  public stopNativeDualLink() {
+    const res = this.nativeBridge.stopDualLink();
+    if (res.ok) this.logEvent('net', 'Stopped integrated Android Native Dual-Link radio bonding');
+    return res;
+  }
+
+  public probeNativeRadios() {
+    const res = this.nativeBridge.probeRadios();
+    if (res.ok) this.logEvent('path', 'Triggered simultaneous Wi-Fi + 5G + Satellite NTN native radio probe');
+    return res;
+  }
+
+  public requestNativeVpnTunnel(udpHost?: string, udpPort?: number) {
+    const res = this.nativeBridge.requestVpnTunnel({
+      ...(udpHost ? { udpHost } : {}),
+      ...(udpPort ? { udpPort } : {}),
+    });
+    if (res.ok) this.logEvent('net', 'Requested Android VpnService TUN consent (10.88.0.2/24)');
+    return res;
+  }
+
+  public stopNativeVpnTunnel() {
+    const res = this.nativeBridge.stopVpnTunnel();
+    if (res.ok) this.logEvent('net', 'Stopped Android VpnService TUN tunnel');
+    return res;
+  }
 
   private emptyPath(slot: PathSlot): ClientPathRuntime {
     return {
@@ -251,6 +357,39 @@ export class StrataTransportClient {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  public onSemanticFrame(listener: (frame: SemanticFrameBroadcast) => void): () => void {
+    this.semanticFrameListeners.add(listener);
+    return () => {
+      this.semanticFrameListeners.delete(listener);
+    };
+  }
+
+  public onTelemetry(listener: (telemetry: StrataTelemetryMessage) => void): () => void {
+    this.telemetryListeners.add(listener);
+    if (this.latestTelemetry) listener(this.latestTelemetry);
+    return () => {
+      this.telemetryListeners.delete(listener);
+    };
+  }
+
+  public onPli(listener: (pli: StrataPliMessage) => void): () => void {
+    this.pliListeners.add(listener);
+    return () => {
+      this.pliListeners.delete(listener);
+    };
+  }
+
+  public onBinaryFrame(listener: (raw: Uint8Array, slot: PathSlot) => void): () => void {
+    this.binaryFrameListeners.add(listener);
+    return () => {
+      this.binaryFrameListeners.delete(listener);
+    };
+  }
+
+  public getLatestTelemetry(): StrataTelemetryMessage | null {
+    return this.latestTelemetry;
   }
 
   private emit() {
@@ -675,14 +814,46 @@ export class StrataTransportClient {
       });
     }
 
-    activeConstraints.push({
-      id: 'browser-nic-sandbox',
-      severity: 'boundary',
-      title: 'Browser Raw-Radio Binding Boundary',
-      reason: 'Browser security sandboxes prohibit SO_BINDTODEVICE / OS modem pinning.',
-      enforcedBehavior:
-        'Live subflows bond concurrently across the OS active route and survive carrier IP switches via 64-bit CID; use the wire-compatible Rust/Android/iOS Native Kit to pin Wi-Fi + 5G + LEO Satellite simultaneously.',
+    const nativeState = this.nativeBridge.getState();
+    components.push({
+      id: 'native-dual-link',
+      name: 'Integrated Native Dual-Link Component',
+      side: 'client',
+      moduleRef: 'native/android + src/transport/NativeDualLinkBridge.ts',
+      health: !nativeState.available
+        ? 'constrained'
+        : nativeState.connectionState === 'error'
+        ? 'degraded'
+        : nativeState.activeRadioCount >= 2
+        ? 'operational'
+        : 'constrained',
+      healthReason: nativeState.available
+        ? `Android bridge v${nativeState.bridgeVersion} (${nativeState.connectionState}) · ${nativeState.activeRadioCount} physical radio(s) · VPN ${nativeState.vpnState}`
+        : 'Browser fallback mode (Strata Android native host not attached)',
+      liveMetric: nativeState.available
+        ? `${nativeState.activeRadioCount} radios · SL ${nativeState.recommendedQuantizationBits}b · ${nativeState.handoffCount} handoffs`
+        : 'Web Multipath Active',
+      connectsTo: ['central-brain', 'wire-codec', 'server-ingest'],
+      capabilities: [
+        'Simultaneous physical Wi-Fi (Slot 0), 5G/LTE (Slot 1), and Satellite NTN (Slot 2) socket pinning on Android',
+        'Shared 64-bit CID + P-384 session synchronization with zero competing connection managers',
+        'Bidirectional permission, lifecycle, radio handoff, and SemantLink v2 Contract v1.1.0 frame dispatch',
+      ],
+      limitations: nativeState.available
+        ? ['Physical dual-radio throughput and Satellite NTN availability depend on host Android device hardware']
+        : ['Raw OS NIC pinning requires running Strata01 inside the integrated Android APK host'],
     });
+
+    if (!nativeState.available) {
+      activeConstraints.push({
+        id: 'browser-nic-sandbox',
+        severity: 'boundary',
+        title: 'Browser Raw-Radio Binding Boundary',
+        reason: 'Browser security sandboxes prohibit SO_BINDTODEVICE / OS modem pinning.',
+        enforcedBehavior:
+          'Live subflows bond concurrently across the OS active route and survive carrier IP switches via 64-bit CID; launch Strata inside the unified Android APK host to activate physical Wi-Fi + 5G + Satellite NTN pinning via StrataNativeBridge.',
+      });
+    }
 
     return {
       capturedAt: Date.now(),
@@ -697,6 +868,7 @@ export class StrataTransportClient {
   }
 
   public getSnapshot(): ClientSnapshot {
+    const nativeDualLink = this.nativeBridge.getState();
     const brainSnap = this.brain.getSnapshot({
       paths: this.paths,
       deviceNet: this.deviceNet,
@@ -706,6 +878,7 @@ export class StrataTransportClient {
       queuedOutboxCount: this.pendingOutbox.length,
       authenticated: Boolean(this.cid && this.token && this.status === 'connected'),
       cid: this.cid,
+      nativeDualLink,
     });
     return {
       status: this.status,
@@ -725,6 +898,7 @@ export class StrataTransportClient {
       serverState: this.serverState,
       selfModel: this.buildSelfModel(brainSnap),
       brain: brainSnap,
+      nativeDualLink,
       liveEvents: [...this.liveEvents],
     };
   }
@@ -763,7 +937,7 @@ export class StrataTransportClient {
     this.closeActiveSocketsAndTimers();
     this.status = 'connecting';
     this.errorMessage = undefined;
-    this.browserCapabilities = auditBrowserCapabilities();
+    this.browserCapabilities = auditBrowserCapabilities(this.nativeBridge.isAvailable());
     this.deviceNet = readDeviceNetwork(this.deviceNet, false);
     this.attachNetworkListeners();
     this.emit();
@@ -792,6 +966,10 @@ export class StrataTransportClient {
         this.cid = data.cid;
         this.token = data.token;
         this.logEvent('net', `Bound new 64-bit CID ${this.cid} (observed IP ${data.clientIp})`);
+      }
+
+      if (this.nativeBridge.isAvailable()) {
+        this.nativeBridge.syncSession({ cid: this.cid, token: this.token });
       }
 
       this.status = 'connected';
@@ -886,17 +1064,30 @@ export class StrataTransportClient {
       };
 
       ws.onmessage = (evt) => {
-        if (typeof evt.data !== 'string') return;
+        if (typeof evt.data !== 'string') {
+          if (evt.data instanceof ArrayBuffer) {
+            const raw = new Uint8Array(evt.data);
+            for (const fn of this.binaryFrameListeners) {
+              try {
+                fn(raw, slot);
+              } catch {
+                // isolate listener errors
+              }
+            }
+          }
+          return;
+        }
         try {
           const msg = JSON.parse(evt.data);
-          if (msg.kind === 'connected') {
+          const msgType = msg?.type ?? msg?.kind;
+          if (msgType === 'connected') {
             this.paths[slot].connected = true;
             this.logEvent('path', `Path ${slot} WebSocket socket established (CID ${this.cid.slice(0, 8)}…)`);
             void this.probeWebSocketPath(slot);
             this.evaluateAutopilot(`Path ${slot} connected`);
             void this.drainPendingOutbox();
             this.emit();
-          } else if (msg.kind === 'ack') {
+          } else if (msgType === 'ack') {
             this.paths[slot].framesAcked += 1;
             this.paths[slot].lastAckAt = Date.now();
             if (msg.globalSeq && this.pendingProbeTs.has(msg.globalSeq)) {
@@ -908,8 +1099,36 @@ export class StrataTransportClient {
               this.logEvent('fec', `Server reconstructed missing seq #${msg.fecRecoveredSeq} via XOR-FEC parity`);
             }
             this.emit();
-          } else if (msg.kind === 'datagram') {
+          } else if (msgType === 'datagram') {
             void this.refreshServerState();
+          } else if (msgType === 'semantic-frame') {
+            const frame = msg as SemanticFrameBroadcast;
+            for (const fn of this.semanticFrameListeners) {
+              try {
+                fn(frame);
+              } catch {
+                // isolate listener errors
+              }
+            }
+          } else if (msgType === 'telemetry') {
+            const telemetry = msg as StrataTelemetryMessage;
+            this.latestTelemetry = telemetry;
+            for (const fn of this.telemetryListeners) {
+              try {
+                fn(telemetry);
+              } catch {
+                // isolate listener errors
+              }
+            }
+          } else if (msgType === 'pli') {
+            const pli = msg as StrataPliMessage;
+            for (const fn of this.pliListeners) {
+              try {
+                fn(pli);
+              } catch {
+                // isolate listener errors
+              }
+            }
           }
         } catch {
           // ignore malformed JSON
@@ -1242,6 +1461,232 @@ export class StrataTransportClient {
     await this.refreshServerState();
     this.emit();
     return results.some(Boolean);
+  }
+
+  /**
+   * Initializes a persistent open-ended semantic stream on reserved streamId `2..9`
+   * (Contract v1.1.0) and registers non-blocking admission with CentralBrain.
+   */
+  public async initSemanticStream(streamId = DEFAULT_SEMANTIC_STREAM_ID): Promise<boolean> {
+    if (!this.cid || !this.token) return false;
+    if (!isReservedSemanticStreamId(streamId)) {
+      throw new Error(`Semantic streamId must be in reserved range 2..9 (got ${streamId})`);
+    }
+    const admission = this.brain.requestAdmission(
+      {
+        opId: `semantic-stream-${streamId}`,
+        kind: 'semantic-stream',
+        label: `Persistent Semantic Stream #${streamId}`,
+      },
+      this.paths,
+      this.serverIntrospection
+    );
+    if (!admission.allowed) return false;
+
+    const res = await fetch('/api/strata/stream/init', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-strata-cid': this.cid,
+        Authorization: `Bearer ${this.token}`,
+      },
+      body: JSON.stringify({
+        streamId,
+        kind: 'semantic-stream',
+        expectedChunks: 0,
+        expectedBytes: 0,
+        fileName: `semantic-${streamId}.sl`,
+        mimeType: 'application/octet-stream',
+      }),
+    });
+    if (res.ok) {
+      this.initializedSemanticStreams.add(streamId);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Dispatches a raw binary SemantLink v2 frame (`SL`/`SD`/`SA`/`SE`) over a persistent
+   * reserved `streamId` (`2..9`). Automatically detects semantic magic and priority-mirrors
+   * critical frames (`SA`/`SL`/`SE`, and `SD` when degraded) across all active dispatchable
+   * paths without polling `refreshServerState()` per packet.
+   */
+  public async sendSemanticPacket(
+    payload: Uint8Array,
+    opts?: { streamId?: number; chunkIdx?: number; mirror?: boolean; isKeyframe?: boolean }
+  ): Promise<{
+    ok: boolean;
+    streamId: number;
+    chunkIdx: number;
+    magic: SemanticMagic | 'RAW';
+    mirrored: boolean;
+    pathsUsed: PathSlot[];
+  }> {
+    const streamId = opts?.streamId ?? DEFAULT_SEMANTIC_STREAM_ID;
+    if (!isReservedSemanticStreamId(streamId)) {
+      throw new Error(`Semantic streamId must be in reserved range 2..9 (got ${streamId})`);
+    }
+    const magic = detectSemanticMagic(payload);
+    const prevSeq = this.semanticSeqByStream.get(streamId) ?? 0;
+    const chunkIdx = opts?.chunkIdx !== undefined ? opts.chunkIdx : prevSeq;
+    this.semanticSeqByStream.set(streamId, Math.max(prevSeq, chunkIdx + 1));
+
+    if (!this.cid || !this.token || payload.byteLength === 0) {
+      return { ok: false, streamId, chunkIdx, magic: magic ?? 'RAW', mirrored: false, pathsUsed: [] };
+    }
+
+    const active = this.getAvailablePaths('min_rtt_fec');
+    if (active.length === 0) {
+      return { ok: false, streamId, chunkIdx, magic: magic ?? 'RAW', mirrored: false, pathsUsed: [] };
+    }
+
+    const degraded =
+      active.length <= 2 &&
+      ((this.latestTelemetry?.estimatedLossPct ?? 0) >= 3 ||
+        active.some((s) => this.paths[s].errors > 1 || (this.paths[s].rttMs ?? 0) >= 140));
+
+    const shouldMirror =
+      active.length >= 2 &&
+      requiresSemanticMirroring(magic, streamId, {
+        degraded,
+        forceMirror: opts?.mirror,
+      });
+
+    const targetSlots: PathSlot[] = shouldMirror
+      ? active
+      : [active[this.roundRobinCursor++ % active.length]];
+
+    const flags = opts?.isKeyframe || magic === 'SL' ? FLAG_SEMANTIC_KEYFRAME : 0;
+
+    const sends = targetSlots.map((slot, idx) => {
+      const frame = encodeStrataFrame({
+        version: 1,
+        type: idx === 0 ? FrameType.DATA : FrameType.MIRROR_DUP,
+        pathSlot: slot,
+        flags,
+        cidHex: this.cid,
+        streamId,
+        globalSeq: chunkIdx,
+        blockId: 0,
+        fecK: 0,
+        shardIndex: 0,
+        originalLen: payload.byteLength,
+        payload,
+      });
+      return this.transmitFrameOnPath(slot, frame);
+    });
+
+    const results = await Promise.all(sends);
+    const pathsUsed = targetSlots.filter((_, i) => results[i]);
+    return {
+      ok: results.some(Boolean),
+      streamId,
+      chunkIdx,
+      magic: magic ?? 'RAW',
+      mirrored: shouldMirror && pathsUsed.length >= 2,
+      pathsUsed,
+    };
+  }
+
+  /**
+   * Sends a receiver-to-sender Picture Loss Indication (PLI) over an active `/ws/strata` socket.
+   */
+  public sendPli(
+    streamId = DEFAULT_SEMANTIC_STREAM_ID,
+    reason = 'missing-keyframe',
+    extra?: { missingBaseSeq?: number; lastGoodSeq?: number }
+  ): boolean {
+    if (!this.cid || !isReservedSemanticStreamId(streamId)) return false;
+    const openWs =
+      [this.wsMap.get(PathSlot.WS_PRIMARY), this.wsMap.get(PathSlot.WS_SECONDARY)].find(
+        (ws) => ws && ws.readyState === WebSocket.OPEN
+      ) ?? null;
+    if (!openWs) return false;
+    openWs.send(
+      JSON.stringify({
+        type: 'pli',
+        kind: 'pli',
+        contractVersion: CONTRACT_VERSION,
+        streamId,
+        reason,
+        requestedAtMs: Date.now(),
+        ...(extra?.missingBaseSeq !== undefined ? { missingBaseSeq: extra.missingBaseSeq } : {}),
+        ...(extra?.lastGoodSeq !== undefined ? { lastGoodSeq: extra.lastGoodSeq } : {}),
+      })
+    );
+    return true;
+  }
+
+  /**
+   * Returns a unified SemantLink v2 connectivity adapter that routes `SL`/`SD`/`SA`/`SE`
+   * frames through Android's physical Wi-Fi + 5G + Satellite NTN dual-link engine when hosted
+   * natively (with automatic fallback to Strata01 WebSocket/HTTP multipath on error or on web).
+   */
+  public getSemantLinkConnectivity(): SemantLinkConnectivityAdapter {
+    return {
+      contractVersion: CONTRACT_VERSION,
+      isNativeDualLinkActive:
+        this.nativeBridge.isAvailable() && this.nativeBridge.getState().activeRadioCount > 0,
+      getRecommendedQuantizationBits: () => {
+        const nativeState = this.nativeBridge.getState();
+        if (nativeState.available && nativeState.activeRadioCount > 0) {
+          return nativeState.recommendedQuantizationBits;
+        }
+        return this.latestTelemetry?.recommendedQuantizationBits ?? 16;
+      },
+      getActivePathCount: () => {
+        const nativeState = this.nativeBridge.getState();
+        if (nativeState.available && nativeState.activeRadioCount > 0) {
+          return nativeState.activeRadioCount;
+        }
+        return this.getAvailablePaths('min_rtt_fec').length;
+      },
+      sendSemanticFrame: async (payload, options) => {
+        const streamId = options?.streamId ?? DEFAULT_SEMANTIC_STREAM_ID;
+        const nativeState = this.nativeBridge.getState();
+        if (
+          nativeState.available &&
+          nativeState.activeRadioCount > 0 &&
+          (nativeState.connectionState === 'connected' || nativeState.connectionState === 'degraded')
+        ) {
+          const ack = await this.nativeBridge.sendSemanticFrame(payload, {
+            streamId,
+            isKeyframe: options?.isKeyframe,
+          });
+          if (ack.ok) {
+            return {
+              ok: true,
+              transport: 'native-android',
+              streamId: ack.streamId,
+              chunkIdx: ack.chunkIdx ?? 0,
+              magic: ack.magic ?? detectSemanticMagic(payload) ?? 'RAW',
+              pathsUsed: ack.pathsUsed ?? nativeState.activeRadioSlots,
+            };
+          }
+        }
+        const webRes = await this.sendSemanticPacket(payload, {
+          streamId,
+          isKeyframe: options?.isKeyframe,
+        });
+        return {
+          ok: webRes.ok,
+          transport: 'web-multipath',
+          streamId: webRes.streamId,
+          chunkIdx: webRes.chunkIdx,
+          magic: webRes.magic,
+          pathsUsed: webRes.pathsUsed,
+        };
+      },
+      sendPli: async (streamId = DEFAULT_SEMANTIC_STREAM_ID, reason = 'missing-keyframe') => {
+        const wsOk = this.sendPli(streamId, reason);
+        if (wsOk) return true;
+        if (this.nativeBridge.isAvailable()) {
+          return this.nativeBridge.sendPli(streamId, reason);
+        }
+        return false;
+      },
+    };
   }
 
   public async sendBondedTransfer(
@@ -2262,5 +2707,8 @@ export class StrataTransportClient {
       }
     }
     this.wsMap.clear();
+    this.nativeStateUnsub?.();
+    this.nativeEventUnsub?.();
+    this.nativeBridge.dispose();
   }
 }

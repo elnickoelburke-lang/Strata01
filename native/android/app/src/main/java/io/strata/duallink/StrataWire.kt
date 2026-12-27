@@ -224,14 +224,56 @@ object StrataWire {
         return cipher.doFinal(ciphertext)
     }
 
-    /** Detects SemantLink v2 magic headers (`SL`, `SD`, `SA`) for automatic multi-radio mirror priority. */
+    const val SEMANTIC_STREAM_ID_MIN: Int = 2
+    const val SEMANTIC_STREAM_ID_MAX: Int = 9
+    const val DEFAULT_SEMANTIC_STREAM_ID: Int = 2
+    const val SE_V1_HEADER_BYTES: Int = 32
+
+    fun isReservedSemanticStreamId(streamId: Int): Boolean =
+        streamId in SEMANTIC_STREAM_ID_MIN..SEMANTIC_STREAM_ID_MAX
+
+    /**
+     * Detects SemantLink v2 magic headers (`SL`, `SD`, `SA`, and 32-byte E2EE `SE` v1)
+     * for automatic multi-radio mirror priority (zero-FEC-buffering-delay failover objective).
+     */
     fun detectSemantLinkMagic(payload: ByteArray): String? {
         if (payload.size < 3 || payload[0] != 'S'.code.toByte()) return null
         return when (payload[1]) {
             'L'.code.toByte() -> "SL"
             'D'.code.toByte() -> "SD"
             'A'.code.toByte() -> "SA"
+            'E'.code.toByte() -> {
+                if (
+                    payload.size >= SE_V1_HEADER_BYTES &&
+                    payload[2] == 0x01.toByte() &&
+                    payload[3] == 0x01.toByte()
+                ) {
+                    "SE"
+                } else {
+                    null
+                }
+            }
             else -> null
         }
+    }
+
+    /**
+     * Canonical SemantLink v2 quantization ceiling strictly in `{16, 12, 8}` (never `10`).
+     */
+    fun computeRecommendedQuantBits(
+        activePaths: Int,
+        lossPct: Double = 0.0,
+        rttMs: Double = 0.0,
+    ): Int = when {
+        activePaths <= 1 || lossPct > 10.0 -> 8
+        lossPct >= 3.0 || rttMs >= 140.0 -> 12
+        else -> 16
+    }
+
+    /** Normalizes any quantization bit-depth hint into canonical `{16, 12, 8}` (snaps legacy 10 -> 12). */
+    fun normalizeQuantBits(bits: Int): Int = when {
+        bits >= 16 -> 16
+        bits >= 10 -> 12
+        else -> 8
     }
 }

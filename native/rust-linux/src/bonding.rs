@@ -27,8 +27,8 @@ use crate::crypto::{
 };
 use crate::fec::{encode_fec_block, try_reconstruct_missing_shard, FecShardData};
 use crate::semantlink::{
-    build_semantlink_test_frame, detect_semantlink_frame, recommended_quantization_bits,
-    SemantLinkKind,
+    build_semantlink_test_frame, detect_semantlink_frame, is_reserved_semantic_stream_id,
+    recommended_quantization_bits, SemantLinkKind,
 };
 use crate::wire::{
     decode_strata_frame, encode_strata_frame, parse_cid_hex, FrameType, StrataFrameHeader,
@@ -256,7 +256,13 @@ pub async fn send_bonded_payload(
     }
 
     let semantlink_kind = detect_semantlink_frame(data);
-    let force_mirror = opts.mirror || semantlink_kind.map(|k| k.requires_mirror_priority()).unwrap_or(false);
+    let is_semantic_stream = is_reserved_semantic_stream_id(opts.stream_id);
+    let is_se_v1 = semantlink_kind.map(|k| k.is_se_v1_encrypted()).unwrap_or(false);
+    // Keep XOR-FEC active and avoid double-encrypting SemantLink SE v1 end-to-end encrypted payloads.
+    let use_transport_aead = opts.encrypt_aead && !is_se_v1;
+    let force_mirror = opts.mirror
+        || is_semantic_stream
+        || semantlink_kind.map(|k| k.requires_mirror_priority()).unwrap_or(false);
 
     let sha256_hex = hex::encode(Sha256::digest(data));
     let aead_key = derive_aes256_gcm_key(token, &cid);
@@ -346,7 +352,7 @@ pub async fn send_bonded_payload(
                     tokio::time::sleep(Duration::from_millis(opts.satcom_delay_ms)).await;
                 }
 
-                let wire_payload = if opts.encrypt_aead {
+                let wire_payload = if use_transport_aead {
                     encrypt_payload_aes256_gcm(
                         &aead_key,
                         &cid,
@@ -403,7 +409,8 @@ pub async fn send_bonded_payload(
         }
 
         // 2. Dispatch XOR-FEC parity shard on backup/secondary healthy link when k >= 2
-        if encoded.k >= 2 && !opts.encrypt_aead {
+        //    (Always kept enabled for SemantLink SE v1 payloads since SE encrypts above transport)
+        if encoded.k >= 2 && !use_transport_aead {
             let healthy_indices: Vec<usize> = links
                 .iter()
                 .enumerate()
