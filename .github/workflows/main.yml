@@ -100,11 +100,11 @@ jobs:
       - name: Run Rust unit tests (STRA v1, XOR-FEC, RS-FEC, PQ-Hybrid, AES-256-GCM, SemantLink v2)
         id: rust_test
         working-directory: native/rust-linux
-        run: cargo test --locked || cargo test
+        run: cargo test --locked
       - name: Compile release Linux binary
         id: rust_build
         working-directory: native/rust-linux
-        run: cargo build --release
+        run: cargo build --release --locked
       - name: Upload Linux binary artifact
         uses: actions/upload-artifact@v4
         with:
@@ -237,7 +237,6 @@ jobs:
     name: Free-Tier Android Emulator Smoke Test (ci_emulator only)
     needs: build-android-apk
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
