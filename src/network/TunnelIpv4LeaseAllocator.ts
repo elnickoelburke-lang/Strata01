@@ -46,16 +46,20 @@ export class TunnelIpv4LeaseAllocator {
 
   constructor(
     cidr = '10.88.0.0/24',
-    private readonly mtu = 1380
+    private readonly mtu = 1380,
+    private readonly firstHostOffset = 10
   ) {
     this.pool = parsePool(cidr);
     if (!Number.isInteger(mtu) || mtu < 576 || mtu > 9000) throw new Error('Invalid tunnel MTU');
+    if (!Number.isInteger(firstHostOffset) || firstHostOffset < 2 || this.pool.first - 2 + firstHostOffset > this.pool.last) {
+      throw new Error('Tunnel pool has no usable client addresses after reserved infrastructure addresses');
+    }
   }
 
   allocate(cid: string): TunnelIpv4Lease {
     const existing = this.leasesByCid.get(cid);
     if (existing) return { ...existing };
-    for (let candidate = this.pool.first; candidate <= this.pool.last; candidate += 1) {
+    for (let candidate = this.pool.first - 2 + this.firstHostOffset; candidate <= this.pool.last; candidate += 1) {
       const address = numberToIpv4(candidate);
       if (candidate === this.pool.gateway || this.cidsByAddress.has(address)) continue;
       const lease: TunnelIpv4Lease = {
