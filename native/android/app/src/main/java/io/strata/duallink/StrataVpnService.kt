@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -43,6 +44,7 @@ class StrataVpnService : VpnService() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var tunnelJob: Job? = null
     private var tunInterface: ParcelFileDescriptor? = null
     private val pinnedSockets = ConcurrentHashMap<Int, DatagramSocket>()
     private val seenReturnSeqs = Collections.newSetFromMap(ConcurrentHashMap<Int, Boolean>())
@@ -138,7 +140,8 @@ class StrataVpnService : VpnService() {
 
         controller.notifyVpnStateChanged("active")
 
-        scope.launch {
+        tunnelJob = scope.launch {
+            val tunnelScope = this
             val creds = runCatching { bonding.session ?: bonding.bootstrapSession(httpUrl) }
                 .onFailure { err ->
                     controller.notifyVpnStateChanged("error", "Session bootstrap failed: ${err.message}")
@@ -175,7 +178,7 @@ class StrataVpnService : VpnService() {
                             ?: DatagramSocket().apply { protect(this) }
                         sock.soTimeout = 0
                         pinnedSockets[slot] = sock
-                        launchReturnReceiver(slot, sock, p384, creds.cidBytes, tunOut, tunWriteLock)
+                        launchReturnReceiver(tunnelScope, slot, sock, p384, creds.cidBytes, tunOut, tunWriteLock)
                     }
                 }
             }
@@ -269,6 +272,7 @@ class StrataVpnService : VpnService() {
     }
 
     private fun launchReturnReceiver(
+        tunnelScope: CoroutineScope,
         slot: Int,
         sock: DatagramSocket,
         p384: StrataP384Session,
@@ -276,7 +280,7 @@ class StrataVpnService : VpnService() {
         tunOut: FileOutputStream,
         tunWriteLock: Any,
     ) {
-        scope.launch {
+        tunnelScope.launch {
             val rxBuf = ByteArray(2048)
             val rxPkt = DatagramPacket(rxBuf, rxBuf.size)
             while (isActive && !sock.isClosed) {
@@ -313,6 +317,10 @@ class StrataVpnService : VpnService() {
     }
 
     private fun stopTunnel() {
+        // Cancel the entire tunnel coroutine tree before closing its TUN descriptor/sockets.
+        // This prevents keepalive/receiver children from reopening sockets after STOP.
+        tunnelJob?.cancel()
+        tunnelJob = null
         for ((_, sock) in pinnedSockets) {
             runCatching { sock.close() }
         }
