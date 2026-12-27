@@ -53,6 +53,12 @@ android {
         debug {
             isMinifyEnabled = false
         }
+        create("verify") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".verify"
+            versionNameSuffix = "-verify"
+            matchingFallbacks += listOf("debug")
+        }
     }
 
     compileOptions {

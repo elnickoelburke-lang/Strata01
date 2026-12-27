@@ -25,6 +25,12 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".PhysicalVerificationActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="true"
+            android:label="Strata Physical Verify" />
+
         <service
             android:name=".StrataVpnService"
             android:exported="false"

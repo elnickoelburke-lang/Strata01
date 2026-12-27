@@ -1,21 +1,106 @@
-name: Build Strata Linux Binary & Android APK
+name: Strata01 + SemantLink v2 Zero-Cost CI & Verification Pipeline
 
 on:
   push:
     branches: [main, master]
+  pull_request:
+    branches: [main, master]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
+  verify-web-and-contract:
+    name: Web Build, Contract v1.1.0 & Verification Pipeline Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: TypeScript type-check (lint)
+        id: lint
+        run: npm run lint
+      - name: Production Vite bundle build
+        id: build
+        run: npm run build
+      - name: Server syntax check (Node 22 native TS)
+        id: server_check
+        run: node --check server.ts
+      - name: Native Dual-Link bridge simulated unit tests
+        id: bridge_tests
+        env:
+          STRATA_NO_AUTOSTART: '1'
+        run: node --test tests/native-dual-link-bridge.test.ts
+      - name: Canonical Contract v1.1.0 live HTTP/WS/UDP tests
+        id: contract_tests
+        env:
+          STRATA_NO_AUTOSTART: '1'
+        run: node --test tests/strata-semantlink-contract.test.ts
+      - name: Verification pipeline & Two-Device E2E receiver tests
+        id: verify_tests
+        env:
+          STRATA_NO_AUTOSTART: '1'
+        run: node --test tests/verification-pipeline.test.ts
+      - name: Emit machine-readable CI web/contract checks JSON
+        if: always()
+        env:
+          OUT_LINT: ${{ steps.lint.outcome }}
+          OUT_BUILD: ${{ steps.build.outcome }}
+          OUT_SERVER: ${{ steps.server_check.outcome }}
+          OUT_BRIDGE: ${{ steps.bridge_tests.outcome }}
+          OUT_CONTRACT: ${{ steps.contract_tests.outcome }}
+          OUT_VERIFY: ${{ steps.verify_tests.outcome }}
+        run: |
+          mkdir -p ci-checks
+          node -e '
+            const fs = require("node:fs");
+            const now = new Date().toISOString();
+            const mapStatus = (o) => (o === "success" ? "passed" : o === "skipped" ? "skipped" : "failed");
+            const checks = [
+              { id: "CI-WEB-1", name: "TypeScript Type-Check (tsc --noEmit)", category: "web_build", provenance: "ci_unit", status: mapStatus(process.env.OUT_LINT), detail: "npm run lint on Node 22", observedAtIso: now },
+              { id: "CI-WEB-2", name: "Production Vite Web Build", category: "web_build", provenance: "ci_unit", status: mapStatus(process.env.OUT_BUILD), detail: "npm run build", observedAtIso: now },
+              { id: "CI-WEB-3", name: "Express/WS/UDP Server Syntax Check", category: "web_build", provenance: "ci_unit", status: mapStatus(process.env.OUT_SERVER), detail: "node --check server.ts", observedAtIso: now },
+              { id: "SIM-BRIDGE-1", name: "Native Dual-Link Bridge Tests (Mocked Android WebView Bridge)", category: "native_bridge", provenance: "simulated", status: mapStatus(process.env.OUT_BRIDGE), detail: "tests/native-dual-link-bridge.test.ts (simulated host doubles)", observedAtIso: now },
+              { id: "CI-CONTRACT-1", name: "Canonical Contract v1.1.0 Live HTTP/WS/UDP Golden Vectors", category: "contract_v110", provenance: "ci_unit", status: mapStatus(process.env.OUT_CONTRACT), detail: "tests/strata-semantlink-contract.test.ts (6 golden vectors, XOR-FEC, PLI, sliding window)", observedAtIso: now },
+              { id: "CI-VERIFY-1", name: "Verification Schema, Anti-Emulator Guard & Two-Device Receiver E2E", category: "two_device_e2e", provenance: "ci_unit", status: mapStatus(process.env.OUT_VERIFY), detail: "tests/verification-pipeline.test.ts", observedAtIso: now }
+            ];
+            fs.writeFileSync("ci-checks/ci-web-checks.json", JSON.stringify({ checks }, null, 2) + "\n");
+          '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-web-checks
+          path: ci-checks/ci-web-checks.json
+
   build-linux-rust:
-    name: Build Rust/Linux Dual-Link Binary (x86_64)
+    name: Build & Test Rust/Linux Dual-Link Core (x86_64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run Rust unit tests (STRA v1, XOR-FEC, PQ-Hybrid, AES-256-GCM)
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            native/rust-linux/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('native/rust-linux/Cargo.toml', 'native/rust-linux/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Run Rust unit tests (STRA v1, XOR-FEC, RS-FEC, PQ-Hybrid, AES-256-GCM, SemantLink v2)
+        id: rust_test
         working-directory: native/rust-linux
         run: cargo test --locked || cargo test
       - name: Compile release Linux binary
+        id: rust_build
         working-directory: native/rust-linux
         run: cargo build --release
       - name: Upload Linux binary artifact
@@ -23,9 +108,31 @@ jobs:
         with:
           name: strata-native-linux-x86_64
           path: native/rust-linux/target/release/strata-native
+      - name: Emit machine-readable Rust CI checks JSON
+        if: always()
+        env:
+          OUT_TEST: ${{ steps.rust_test.outcome }}
+          OUT_BUILD: ${{ steps.rust_build.outcome }}
+        run: |
+          mkdir -p ci-checks
+          node -e '
+            const fs = require("node:fs");
+            const now = new Date().toISOString();
+            const mapStatus = (o) => (o === "success" ? "passed" : o === "skipped" ? "skipped" : "failed");
+            const checks = [
+              { id: "CI-RUST-1", name: "Rust Core Unit Tests (STRA v1, FEC, P-384/PQ, SemantLink v2)", category: "rust_core", provenance: "ci_unit", status: mapStatus(process.env.OUT_TEST), detail: "cargo test in native/rust-linux", observedAtIso: now },
+              { id: "CI-RUST-2", name: "Rust Release Binary Compilation (x86_64-unknown-linux-gnu)", category: "rust_core", provenance: "ci_unit", status: mapStatus(process.env.OUT_BUILD), detail: "cargo build --release -> strata-native", observedAtIso: now }
+            ];
+            fs.writeFileSync("ci-checks/ci-rust-checks.json", JSON.stringify({ checks }, null, 2) + "\n");
+          '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-rust-checks
+          path: ci-checks/ci-rust-checks.json
 
   build-android-apk:
-    name: Build Android Dual-Radio + VpnService APK & Signed Release (API 35)
+    name: Build Android Dual-Link Debug APK, Physical Verify APK & Unit Tests (API 35)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -42,16 +149,27 @@ jobs:
         with:
           gradle-version: '8.9'
       - name: Run Android JVM unit tests (STRA v1, XOR-FEC, Contract v1.1.0)
+        id: android_test
         working-directory: native/android
         run: gradle testDebugUnitTest
-      - name: Assemble debug APK (for instant phone sideloading)
+      - name: Assemble debug APK (for direct phone sideloading)
+        id: apk_debug
         working-directory: native/android
         run: gradle assembleDebug
+      - name: Assemble dedicated Physical Verification APK (app-verify.apk)
+        id: apk_verify
+        working-directory: native/android
+        run: gradle assembleVerify
       - name: Upload Debug Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: strata-duallink-android-apk
           path: native/android/app/build/outputs/apk/debug/app-debug.apk
+      - name: Upload Dedicated Physical Verification APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-physical-verify-apk
+          path: native/android/app/build/outputs/apk/verify/app-verify.apk
 
       - name: Check if Release Signing secrets are configured
         id: release_check
@@ -87,3 +205,129 @@ jobs:
         with:
           name: strata-duallink-android-play-aab
           path: native/android/app/build/outputs/bundle/release/app-release.aab
+
+      - name: Emit machine-readable Android CI checks JSON
+        if: always()
+        env:
+          OUT_TEST: ${{ steps.android_test.outcome }}
+          OUT_DEBUG: ${{ steps.apk_debug.outcome }}
+          OUT_VERIFY: ${{ steps.apk_verify.outcome }}
+        run: |
+          mkdir -p ci-checks
+          node -e '
+            const fs = require("node:fs");
+            const now = new Date().toISOString();
+            const mapStatus = (o) => (o === "success" ? "passed" : o === "skipped" ? "skipped" : "failed");
+            const checks = [
+              { id: "CI-AND-1", name: "Android JVM Unit Tests (StrataWireAndFecTest)", category: "android_jvm", provenance: "ci_unit", status: mapStatus(process.env.OUT_TEST), detail: "gradle testDebugUnitTest", observedAtIso: now },
+              { id: "CI-AND-2", name: "Android Debug APK Build (app-debug.apk)", category: "android_apk", provenance: "ci_unit", status: mapStatus(process.env.OUT_DEBUG), detail: "gradle assembleDebug (API 35)", observedAtIso: now },
+              { id: "CI-AND-3", name: "Dedicated Physical Verification APK Build (app-verify.apk)", category: "android_apk", provenance: "ci_unit", status: mapStatus(process.env.OUT_VERIFY), detail: "gradle assembleVerify (io.strata.duallink.verify)", observedAtIso: now }
+            ];
+            fs.writeFileSync("ci-checks/ci-android-checks.json", JSON.stringify({ checks }, null, 2) + "\n");
+          '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-android-checks
+          path: ci-checks/ci-android-checks.json
+
+  android-emulator-smoke:
+    name: Free-Tier Android Emulator Smoke Test (ci_emulator only)
+    needs: build-android-apk
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: strata-physical-verify-apk
+          path: downloaded-apk
+      - name: Enable KVM group permissions on free ubuntu-latest runner
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Boot Android API 34 Emulator & Smoke-Test app-verify.apk (strictly ci_emulator)
+        id: emu_smoke
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            adb wait-for-device
+            adb install -r -t downloaded-apk/app-verify.apk
+            QEMU_VAL="$(adb shell getprop ro.kernel.qemu | tr -d '\r\n')"
+            MODEL_VAL="$(adb shell getprop ro.product.model | tr -d '\r\n')"
+            echo "Emulator confirmed: model=${MODEL_VAL} ro.kernel.qemu=${QEMU_VAL}"
+            adb logcat -c
+            adb shell am start -W -n io.strata.duallink.verify/io.strata.duallink.PhysicalVerificationActivity
+            sleep 4
+            if adb logcat -d AndroidRuntime:E *:S | grep -q "FATAL EXCEPTION"; then
+              adb logcat -d AndroidRuntime:E *:S
+              exit 1
+            fi
+            echo "PhysicalVerificationActivity launched cleanly on AVD (ci_emulator)."
+      - name: Emit machine-readable Emulator Smoke checks JSON (provenance=ci_emulator)
+        if: always()
+        env:
+          OUT_EMU: ${{ steps.emu_smoke.outcome }}
+        run: |
+          mkdir -p ci-checks
+          node -e '
+            const fs = require("node:fs");
+            const now = new Date().toISOString();
+            const mapStatus = (o) => (o === "success" ? "passed" : o === "skipped" ? "skipped" : "failed");
+            const checks = [
+              {
+                id: "CI-EMU-1",
+                name: "Android API 34 AVD Install & PhysicalVerificationActivity Launch Smoke Test",
+                category: "emulator_smoke",
+                provenance: "ci_emulator",
+                status: mapStatus(process.env.OUT_EMU),
+                detail: "Verified APK install & crash-free launch on GitHub Actions x86_64 AVD (NOT physical hardware)",
+                observedAtIso: now
+              }
+            ];
+            fs.writeFileSync("ci-checks/ci-emulator-checks.json", JSON.stringify({ checks }, null, 2) + "\n");
+          '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-emulator-checks
+          path: ci-checks/ci-emulator-checks.json
+
+  publish-verification-summary:
+    name: Generate Unified Verification Report (JSON + Markdown)
+    needs: [verify-web-and-contract, build-linux-rust, build-android-apk, android-emulator-smoke]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Download CI check JSON fragments
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ci-*-checks
+          path: ci-checks
+          merge-multiple: true
+      - name: Build canonical verification-report.json and verification-summary.md
+        run: |
+          node scripts/verification/generate-report.ts \
+            --ci-checks ci-checks/ci-web-checks.json,ci-checks/ci-rust-checks.json,ci-checks/ci-android-checks.json,ci-checks/ci-emulator-checks.json \
+            --out-json verification-artifacts/verification-report.json \
+            --out-md verification-artifacts/verification-summary.md
+          cat verification-artifacts/verification-summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload canonical verification reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-verification-reports
+          path: |
+            verification-artifacts/verification-report.json
+            verification-artifacts/verification-summary.md

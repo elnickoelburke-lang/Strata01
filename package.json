@@ -9,7 +9,12 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test:bridge": "STRATA_NO_AUTOSTART=1 node --test tests/native-dual-link-bridge.test.ts",
+    "test:contract": "STRATA_NO_AUTOSTART=1 node --test tests/strata-semantlink-contract.test.ts",
+    "test:verification": "STRATA_NO_AUTOSTART=1 node --test tests/verification-pipeline.test.ts",
+    "test:all": "STRATA_NO_AUTOSTART=1 node --test tests/native-dual-link-bridge.test.ts tests/strata-semantlink-contract.test.ts tests/verification-pipeline.test.ts",
+    "verify:report": "node scripts/verification/generate-report.ts"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
