@@ -37,6 +37,7 @@ import { StrataAuditLedger } from './src/security/auditLog.ts';
 import { StrataWebAuthnMfa } from './src/security/webauthnMfa.ts';
 import { decodeReedSolomon, encodeReedSolomon } from './src/protocol/reedSolomon.ts';
 import { StrataDeviceKeyRegistry } from './src/security/deviceKeyAuth.ts';
+import { TunnelIpv4LeaseAllocator, type TunnelIpv4Lease } from './src/network/TunnelIpv4LeaseAllocator.ts';
 import {
   createStripeCheckoutSession,
   getStripeBillingConfig,
@@ -211,6 +212,7 @@ interface IngestWindowSample {
 interface BondingSession {
   cid: string;
   token: string;
+  tunnelLease: TunnelIpv4Lease;
   createdAt: number;
   lastActivityAt: number;
   observedIps: Map<string, ObservedIpRecord>;
@@ -236,6 +238,11 @@ interface BondingSession {
 }
 
 const sessions = new Map<string, BondingSession>();
+const tunnelLeaseAllocator = new TunnelIpv4LeaseAllocator(
+  process.env.STRATA_TUNNEL_POOL_CIDR || '10.88.0.0/24',
+  Number(process.env.STRATA_TUNNEL_MTU || 1380),
+  Number(process.env.STRATA_TUNNEL_RESERVED_HOSTS || 10)
+);
 
 // Enforce OpenSSL FIPS 140-3 boundary at startup when STRATA_REQUIRE_FIPS=true (fails closed).
 const FIPS_STATUS = initializeFipsBoundary();
@@ -1036,6 +1043,7 @@ function pruneIdleSessions() {
           }
         }
       }
+      tunnelLeaseAllocator.release(cid);
       sessions.delete(cid);
     }
   }
@@ -1052,6 +1060,7 @@ function pruneIdleSessions() {
     if (oldestCid) {
       const oldest = sessions.get(oldestCid);
       if (oldest) cleanupSessionTimers(oldest);
+      tunnelLeaseAllocator.release(oldestCid);
       sessions.delete(oldestCid);
     }
   }
@@ -1061,6 +1070,7 @@ function createSession(initialIp: string): BondingSession {
   pruneIdleSessions();
   const cid = crypto.randomBytes(8).toString('hex');
   const token = crypto.randomBytes(32).toString('hex');
+  const tunnelLease = tunnelLeaseAllocator.allocate(cid);
   const now = Date.now();
 
   const observedIps = new Map<string, ObservedIpRecord>();
@@ -1075,6 +1085,7 @@ function createSession(initialIp: string): BondingSession {
   const session: BondingSession = {
     cid,
     token,
+    tunnelLease,
     createdAt: now,
     lastActivityAt: now,
     observedIps,
@@ -1512,6 +1523,10 @@ function serializeSessionState(session: BondingSession) {
   const telemetry = computeSessionTelemetry(session);
   return {
     cid: session.cid,
+    network: {
+      ...session.tunnelLease,
+      leaseExpiresAt: session.lastActivityAt + SESSION_TTL_MS,
+    },
     contractVersion: CONTRACT_VERSION,
     createdAt: session.createdAt,
     lastActivityAt: session.lastActivityAt,
@@ -1885,7 +1900,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       auditLedger.append('DEVICE_KEY_VERIFIED', clientIp, null, authenticatedDevice);
     }
 
-    const session = createSession(clientIp);
+    let session: BondingSession;
+    try {
+      session = createSession(clientIp);
+    } catch (err) {
+      res.status(503).json({
+        error: err instanceof Error ? err.message : 'Unable to allocate tunnel IPv4 address',
+      });
+      return;
+    }
     auditLedger.append('SESSION_CREATED', clientIp, session.cid, {
       activeSessions: sessions.size,
       authenticatedDevice: authenticatedDevice?.keyPrefix ?? 'anonymous',
@@ -1894,6 +1917,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       cid: session.cid,
       token: session.token,
       clientIp,
+      network: {
+        ...session.tunnelLease,
+        leaseExpiresAt: session.lastActivityAt + SESSION_TTL_MS,
+      },
       serverTimeMs: Date.now(),
       authenticatedDevice,
     });
@@ -1917,6 +1944,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     res.json({
       cid: session.cid,
       clientIp,
+      network: {
+        ...session.tunnelLease,
+        leaseExpiresAt: session.lastActivityAt + SESSION_TTL_MS,
+      },
       state: serializeSessionState(session),
     });
   });
@@ -4820,6 +4851,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
   const close = async () => {
     for (const s of sessions.values()) {
       cleanupSessionTimers(s);
+      tunnelLeaseAllocator.release(s.cid);
       for (const set of s.sockets.values()) {
         for (const ws of set) {
           try {
