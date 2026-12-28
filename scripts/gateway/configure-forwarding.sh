@@ -26,6 +26,14 @@ if [[ ! "$POOL_CIDR" =~ ^10\.[0-9]{1,3}\.[0-9]{1,3}\.0/24$ ]]; then
   echo "Only an explicit 10.x.x.0/24 tunnel pool is supported by this deployment script" >&2
   exit 2
 fi
+if ! ip link show dev "$UPLINK_IFACE" >/dev/null 2>&1; then
+  echo "Upstream interface $UPLINK_IFACE does not exist" >&2
+  exit 2
+fi
+if ! command -v nft >/dev/null 2>&1; then
+  echo "nftables is required" >&2
+  exit 2
+fi
 if ! ip link show dev "$TUN_IFACE" >/dev/null 2>&1; then
   ip tuntap add dev "$TUN_IFACE" mode tun group strata
 fi
@@ -44,14 +52,6 @@ if [[ ! "$MTU" =~ ^[0-9]{3,4}$ ]] || (( MTU < 576 || MTU > 9000 )); then
 fi
 ip addr replace "$GATEWAY_IPV4/24" dev "$TUN_IFACE"
 ip link set dev "$TUN_IFACE" mtu "$MTU" up
-if ! ip link show dev "$UPLINK_IFACE" >/dev/null 2>&1; then
-  echo "Upstream interface $UPLINK_IFACE does not exist" >&2
-  exit 2
-fi
-if ! command -v nft >/dev/null 2>&1; then
-  echo "nftables is required" >&2
-  exit 2
-fi
 
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
 nft delete table inet "$TABLE" 2>/dev/null || true
