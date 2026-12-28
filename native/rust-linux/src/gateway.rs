@@ -153,7 +153,7 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
                                     .status()
                                     .map_err(|e| format!("cannot clear stale conntrack state for lease {address}: {e}"))?;
                                 if status.code().unwrap_or(2) > 1 {
-                                    break;
+                                    return Err(format!("failed to clear stale conntrack state for lease {address}"));
                                 }
                             }
                             if let Some(previous_cid) = owners.insert(address, cid) {
