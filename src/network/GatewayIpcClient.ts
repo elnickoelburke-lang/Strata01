@@ -40,11 +40,13 @@ export class GatewayIpcClient {
   private buffer = Buffer.alloc(0);
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
+  private readonly socketPath: string;
+  private readonly onReturnPacket: GatewayReturnHandler;
 
-  constructor(
-    private readonly socketPath: string,
-    private readonly onReturnPacket: GatewayReturnHandler,
-  ) {}
+  constructor(socketPath: string, onReturnPacket: GatewayReturnHandler) {
+    this.socketPath = socketPath;
+    this.onReturnPacket = onReturnPacket;
+  }
 
   connect(): void {
     if (this.closed || this.socket) return;
