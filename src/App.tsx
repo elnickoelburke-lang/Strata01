@@ -17,9 +17,10 @@ import { NativeKitView } from './components/NativeKitView';
 import { SystemSelfModelView } from './components/SystemSelfModelView';
 import { FleetBillingView } from './components/FleetBillingView';
 
-type AppTab = 'tunnel' | 'self-model' | 'handoff' | 'native' | 'fleet';
+type AppTab = 'home' | 'tunnel' | 'self-model' | 'handoff' | 'native' | 'fleet';
 
 const TABS: Array<{ id: AppTab; label: string }> = [
+  { id: 'home', label: 'Overview' },
   { id: 'tunnel', label: 'Live Tunnel' },
   { id: 'self-model', label: 'Self-Model' },
   { id: 'handoff', label: 'Phone Handoff' },
@@ -33,7 +34,7 @@ export default function App() {
     clientRef.current = new StrataTransportClient();
   }
 
-  const [tab, setTab] = useState<AppTab>('tunnel');
+  const [tab, setTab] = useState<AppTab>('home');
   const [snapshot, setSnapshot] = useState<ClientSnapshot>(() => clientRef.current!.getSnapshot());
   const [dropFaultTest, setDropFaultTest] = useState<boolean>(true);
   const [activeTransfer, setActiveTransfer] = useState<TransferProgress | null>(null);
@@ -188,6 +189,39 @@ export default function App() {
       )}
 
       <main className="flex-1">
+        {tab === 'home' && (
+          <section className="max-w-5xl mx-auto w-full px-4 sm:px-6 py-8 space-y-6">
+            <div className="space-y-2">
+              <p className="text-xs font-semibold tracking-[0.18em] uppercase text-cyan-700">Strata · Connectivity</p>
+              <h1 className="text-3xl sm:text-4xl font-display font-semibold tracking-tight text-slate-50">Your connection, made simple.</h1>
+              <p className="max-w-2xl text-sm text-slate-400">Strata manages available transport paths and helps keep data moving. Detailed engineering controls remain available in Advanced.</p>
+            </div>
+            <div className="rounded-2xl border border-slate-800 bg-[#0B1019] p-5 sm:p-7 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-xs text-slate-500">Connection status</p>
+                  <p className="mt-1 text-2xl font-semibold text-slate-50">{snapshot.status === 'connected' ? 'Connected' : snapshot.status === 'error' ? 'Connection needs attention' : 'Connecting…'}</p>
+                  <p className="mt-1 text-sm text-slate-400">{snapshot.status === 'connected' ? 'Strata is ready to transfer data.' : snapshot.status === 'error' ? 'Check the connection and retry.' : 'Checking available connection paths.'}</p>
+                </div>
+                <span className={`rounded-full px-3 py-1.5 text-xs font-semibold ${snapshot.status === 'connected' ? 'bg-emerald-400/10 text-emerald-300' : snapshot.status === 'error' ? 'bg-rose-400/10 text-rose-300' : 'bg-amber-400/10 text-amber-300'}`}>{snapshot.status === 'connected' ? '● Ready' : snapshot.status === 'error' ? '● Attention' : '● Checking'}</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="rounded-xl bg-slate-900/80 p-4"><p className="text-xs text-slate-500">Available paths</p><p className="mt-1 text-2xl font-semibold text-slate-100">{snapshot.brain.resourceHeadroom.availableTransportPaths}/3</p></div>
+                <div className="rounded-xl bg-slate-900/80 p-4"><p className="text-xs text-slate-500">Network</p><p className="mt-1 text-2xl font-semibold text-slate-100">{snapshot.deviceNet.online ? 'Online' : 'Offline'}</p></div>
+                <div className="rounded-xl bg-slate-900/80 p-4"><p className="text-xs text-slate-500">Data transferred</p><p className="mt-1 text-2xl font-semibold text-slate-100">{(snapshot.serverState?.totalBytes ?? 0) < 1048576 ? `${((snapshot.serverState?.totalBytes ?? 0) / 1024).toFixed(1)} KB` : `${((snapshot.serverState?.totalBytes ?? 0) / 1048576).toFixed(2)} MB`}</p></div>
+              </div>
+              <div className="flex flex-wrap gap-3">
+                <button type="button" onClick={() => setTab('tunnel')} className="rounded-xl bg-cyan-400 px-5 py-3 text-sm font-semibold text-slate-950 hover:bg-cyan-300">Send data</button>
+                <button type="button" onClick={() => setTab('handoff')} className="rounded-xl border border-slate-700 px-5 py-3 text-sm font-semibold text-slate-100 hover:bg-slate-800">Connect another device</button>
+                {snapshot.status === 'error' && <button type="button" onClick={() => void clientRef.current?.connect()} className="rounded-xl border border-rose-500/50 px-5 py-3 text-sm font-semibold text-rose-200 hover:bg-rose-950/40">Retry connection</button>}
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button type="button" onClick={() => setTab('self-model')} className="rounded-xl border border-slate-800 bg-[#0B1019] p-5 text-left hover:border-cyan-500/50"><p className="font-semibold text-slate-100">Advanced diagnostics</p><p className="mt-1 text-sm text-slate-400">Run system checks and inspect connection health.</p></button>
+              <button type="button" onClick={() => setTab('native')} className="rounded-xl border border-slate-800 bg-[#0B1019] p-5 text-left hover:border-cyan-500/50"><p className="font-semibold text-slate-100">Native integration</p><p className="mt-1 text-sm text-slate-400">Developer and device-level integration options.</p></button>
+            </div>
+          </section>
+        )}
         {tab === 'tunnel' && (
           <LiveTunnelView
             client={clientRef.current}
