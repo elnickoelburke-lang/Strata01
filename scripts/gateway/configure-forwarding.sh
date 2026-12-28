@@ -34,6 +34,10 @@ if ! command -v nft >/dev/null 2>&1; then
   echo "nftables is required" >&2
   exit 2
 fi
+if ! command -v conntrack >/dev/null 2>&1; then
+  echo "conntrack-tools is required for safe lease reuse" >&2
+  exit 2
+fi
 if ! ip link show dev "$TUN_IFACE" >/dev/null 2>&1; then
   ip tuntap add dev "$TUN_IFACE" mode tun group strata
 fi
