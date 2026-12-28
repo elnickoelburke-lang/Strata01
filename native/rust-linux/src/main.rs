@@ -16,6 +16,7 @@
 mod bonding;
 mod crypto;
 mod fec;
+mod gateway;
 mod p384;
 mod pq_hybrid;
 mod reed_solomon;
@@ -142,6 +143,19 @@ enum Commands {
         cid: Option<String>,
         #[arg(long)]
         token: Option<String>,
+    },
+    /// Run the privileged Linux TUN gateway sidecar for authenticated Node IPC
+    Gateway {
+        #[arg(long, default_value = "/run/strata/gateway.sock")]
+        socket_path: String,
+        #[arg(long, default_value = "strata-gw0")]
+        tun_name: String,
+        #[arg(long, default_value = "10.88.0.1")]
+        gateway_ipv4: String,
+        #[arg(long, default_value_t = 24)]
+        pool_prefix: u8,
+        #[arg(long, default_value_t = 1380)]
+        mtu: u16,
     },
     /// Run a standalone native Rust UDP Bonding Concentrator
     Concentrator {
@@ -397,6 +411,18 @@ async fn main() {
         }
         .await,
 
+        Commands::Gateway {
+            socket_path,
+            tun_name,
+            gateway_ipv4,
+            pool_prefix,
+            mtu,
+        } => {
+            #[cfg(target_os = "linux")]
+            { gateway::run_gateway(&socket_path, &tun_name, &gateway_ipv4, pool_prefix, mtu).await }
+            #[cfg(not(target_os = "linux"))]
+            { let _ = (socket_path, tun_name, gateway_ipv4, pool_prefix, mtu); Err("gateway sidecar requires Linux".into()) }
+        },
         Commands::Concentrator {
             bind,
             cid,
