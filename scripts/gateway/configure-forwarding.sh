@@ -62,9 +62,6 @@ sysctl -w net.ipv4.conf.all.forwarding=1 >/dev/null
 sysctl -w net.ipv4.conf.default.forwarding=1 >/dev/null
 sysctl -w "net.ipv4.conf.$TUN_IFACE.forwarding=1" >/dev/null
 sysctl -w "net.ipv4.conf.$UPLINK_IFACE.forwarding=1" >/dev/null
-sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
-sysctl -w "net.ipv4.conf.$TUN_IFACE.rp_filter=2" >/dev/null
-sysctl -w "net.ipv4.conf.$UPLINK_IFACE.rp_filter=2" >/dev/null
 nft delete table inet "$TABLE" 2>/dev/null || true
 nft -f - <<NFT
 table inet $TABLE {
