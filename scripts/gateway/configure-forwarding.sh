@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TUN_IFACE="${STRATA_GATEWAY_TUN:-strata-gw0}"
+UPLINK_IFACE="${STRATA_GATEWAY_UPLINK:-}"
+POOL_CIDR="${STRATA_TUNNEL_POOL_CIDR:-10.88.0.0/24}"
+TABLE="strata_gateway"
+
+if [[ -z "$UPLINK_IFACE" ]]; then
+  echo "STRATA_GATEWAY_UPLINK must name the administrator-selected upstream interface" >&2
+  exit 2
+fi
+for iface in "$TUN_IFACE" "$UPLINK_IFACE"; do
+  if [[ ! "$iface" =~ ^[A-Za-z0-9_.-]{1,15}$ ]]; then
+    echo "Invalid interface name: $iface" >&2
+    exit 2
+  fi
+done
+if [[ "$TUN_IFACE" == "$UPLINK_IFACE" ]]; then
+  echo "Gateway TUN and upstream interfaces must be different" >&2
+  exit 2
+fi
+if [[ ! "$POOL_CIDR" =~ ^10\.[0-9]{1,3}\.[0-9]{1,3}\.0/24$ ]]; then
+  echo "Only an explicit 10.x.x.0/24 tunnel pool is supported by this deployment script" >&2
+  exit 2
+fi
+if ! ip link show dev "$TUN_IFACE" >/dev/null 2>&1; then
+  echo "Gateway TUN interface $TUN_IFACE does not exist; start the gateway sidecar first" >&2
+  exit 2
+fi
+if ! ip link show dev "$UPLINK_IFACE" >/dev/null 2>&1; then
+  echo "Upstream interface $UPLINK_IFACE does not exist" >&2
+  exit 2
+fi
+if ! command -v nft >/dev/null 2>&1; then
+  echo "nftables is required" >&2
+  exit 2
+fi
+
+sysctl -w net.ipv4.ip_forward=1 >/dev/null
+nft delete table inet "$TABLE" 2>/dev/null || true
+nft -f - <<NFT
+table inet $TABLE {
+  chain forward {
+    type filter hook forward priority filter; policy accept;
+    iifname "$TUN_IFACE" oifname "$UPLINK_IFACE" ip saddr $POOL_CIDR ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16, 100.64.0.0/10 } accept
+    iifname "$UPLINK_IFACE" oifname "$TUN_IFACE" ip daddr $POOL_CIDR ct state established,related accept
+    iifname "$TUN_IFACE" drop
+    oifname "$TUN_IFACE" drop
+  }
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    oifname "$UPLINK_IFACE" ip saddr $POOL_CIDR masquerade
+  }
+}
+NFT
+
+echo "Strata IPv4 forwarding/NAT enabled: $TUN_IFACE -> $UPLINK_IFACE ($POOL_CIDR)"
