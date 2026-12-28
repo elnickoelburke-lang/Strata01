@@ -1977,7 +1977,23 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     });
   });
 
-  // 3. Real RTT & Jitter Probe endpoint (no caching)
+  // 3. Gateway health is explicit; no synthetic success when the sidecar is absent.
+  app.get('/api/strata/gateway/status', (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      connected: gatewayIpc?.isConnected ?? false,
+      queuedPacketDrops: gatewayIpc?.droppedPackets ?? 0,
+      tunnelIpv4: session.tunnelLease.tunnelIpv4,
+      mtu: session.tunnelLease.mtu,
+    });
+  });
+
+  // 4. Real RTT & Jitter Probe endpoint (no caching)
   app.get('/api/strata/probe/:pathSlot', (req, res) => {
     const session = authenticateRequest(req);
     if (!session) {
