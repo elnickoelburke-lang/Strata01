@@ -16,6 +16,7 @@
 mod bonding;
 mod crypto;
 mod fec;
+mod gateway;
 mod p384;
 mod pq_hybrid;
 mod reed_solomon;
@@ -30,8 +31,8 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use crate::bonding::{
-    bootstrap_http_session, open_pinned_udp_socket, probe_links, run_field_failover_demo,
-    run_udp_concentrator, send_bonded_payload, LinkRuntime, SendBondedOptions,
+    bootstrap_http_session, join_http_session, open_pinned_udp_socket, probe_links, run_field_failover_demo,
+    run_udp_concentrator, send_bonded_payload, LinkRuntime, SendBondedOptions, TunnelNetworkConfig,
 };
 use crate::semantlink::{build_semantlink_test_frame, SemantLinkKind};
 use crate::tun_router::run_two_way_bonded_tunnel;
@@ -143,6 +144,19 @@ enum Commands {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Run the privileged Linux TUN gateway sidecar for authenticated Node IPC
+    Gateway {
+        #[arg(long, default_value = "/run/strata/gateway.sock")]
+        socket_path: String,
+        #[arg(long, default_value = "strata-gw0")]
+        tun_name: String,
+        #[arg(long, default_value = "10.88.0.1")]
+        gateway_ipv4: String,
+        #[arg(long, default_value_t = 24)]
+        pool_prefix: u8,
+        #[arg(long, default_value_t = 1380)]
+        mtu: u16,
+    },
     /// Run a standalone native Rust UDP Bonding Concentrator
     Concentrator {
         #[arg(long, default_value = "0.0.0.0:3001")]
@@ -154,6 +168,20 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         decrypt_aead: bool,
     },
+}
+
+async fn resolve_tunnel_session(
+    http_url: &str,
+    cid_opt: Option<String>,
+    token_opt: Option<String>,
+) -> Result<([u8; 8], String, String, TunnelNetworkConfig), String> {
+    let boot = match (cid_opt, token_opt) {
+        (Some(cid), Some(token)) => join_http_session(http_url, &cid, &token).await?,
+        (None, None) => bootstrap_http_session(http_url).await?,
+        _ => return Err("Both --cid and --token must be supplied together".into()),
+    };
+    let cid_bytes = parse_cid_hex(&boot.cid)?;
+    Ok((cid_bytes, boot.cid, boot.token, boot.network))
 }
 
 async fn resolve_session(
@@ -184,7 +212,7 @@ async fn main() {
             cid,
             token,
         } => async {
-            let (cid_bytes, cid_hex, tok) = resolve_session(&http_url, cid, token).await?;
+            let (cid_bytes, cid_hex, tok, network) = resolve_tunnel_session(&http_url, cid, token).await?;
             run_two_way_bonded_tunnel(
                 &http_url,
                 udp_addr,
@@ -195,6 +223,7 @@ async fn main() {
                 cid_bytes,
                 &tok,
                 &tun_name,
+                &network,
             )
             .await
         }
@@ -382,6 +411,18 @@ async fn main() {
         }
         .await,
 
+        Commands::Gateway {
+            socket_path,
+            tun_name,
+            gateway_ipv4,
+            pool_prefix,
+            mtu,
+        } => {
+            #[cfg(target_os = "linux")]
+            { gateway::run_gateway(&socket_path, &tun_name, &gateway_ipv4, pool_prefix, mtu).await }
+            #[cfg(not(target_os = "linux"))]
+            { let _ = (socket_path, tun_name, gateway_ipv4, pool_prefix, mtu); Err("gateway sidecar requires Linux".into()) }
+        },
         Commands::Concentrator {
             bind,
             cid,

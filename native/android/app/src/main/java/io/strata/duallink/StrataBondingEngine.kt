@@ -30,11 +30,21 @@ class StrataBondingEngine(
     private val radioManager: DualRadioManager,
     @Volatile var vpnService: VpnService? = null,
 ) {
+    data class TunnelNetworkConfig(
+        val tunnelIpv4: String,
+        val gatewayIpv4: String,
+        val prefixLength: Int,
+        val mtu: Int,
+        val leaseId: String,
+        val gatewayReady: Boolean,
+    )
+
     data class SessionCredentials(
         val cidHex: String,
         val cidBytes: ByteArray,
         val token: String,
         val aesKey: ByteArray,
+        val network: TunnelNetworkConfig? = null,
     )
 
     data class RadioProbeResult(
@@ -80,11 +90,17 @@ class StrataBondingEngine(
      * Attaches an already-authenticated Strata01 CID + Bearer token from the TypeScript client
      * so native physical-radio transport shares the exact same session without creating duplicates.
      */
-    fun attachExternalSession(cidHex: String, token: String): SessionCredentials {
+    fun attachExternalSession(
+        cidHex: String,
+        token: String,
+        network: TunnelNetworkConfig? = null,
+    ): SessionCredentials {
         val cleanCid = cidHex.trim().lowercase()
         val cidBytes = StrataWire.parseCidHex(cleanCid)
         val existing = session
-        if (existing != null && existing.cidHex == cleanCid && existing.token == token) {
+        if (existing != null && existing.cidHex == cleanCid && existing.token == token &&
+            (network == null || existing.network != null)
+        ) {
             return existing
         }
         initializedSemanticStreams.clear()
@@ -95,6 +111,7 @@ class StrataBondingEngine(
             cidBytes = cidBytes,
             token = token,
             aesKey = StrataWire.deriveAes256GcmKey(token, cidBytes),
+            network = network,
         )
         session = creds
         return creds
@@ -129,7 +146,48 @@ class StrataBondingEngine(
         val json = readJsonResponse(conn, "Session bootstrap")
         val cidHex = json.getString("cid")
         val token = json.getString("token")
-        attachExternalSession(cidHex, token)
+        attachExternalSession(cidHex, token, parseTunnelNetwork(json.optJSONObject("network")))
+    }
+
+    private fun parseTunnelNetwork(json: JSONObject?): TunnelNetworkConfig {
+        require(json != null) { "Session bootstrap omitted its tunnel network lease" }
+        val tunnelIpv4 = json.getString("tunnelIpv4")
+        val gatewayIpv4 = json.getString("gatewayIpv4")
+        val prefixLength = json.getInt("prefixLength")
+        val mtu = json.getInt("mtu")
+        val leaseId = json.getString("leaseId")
+        val gatewayReady = json.optBoolean("gatewayReady", false)
+        val ipv4Pattern = Regex("^(?:[0-9]{1,3}\\.){3}[0-9]{1,3}$")
+        require(ipv4Pattern.matches(tunnelIpv4) && tunnelIpv4.split('.').all { it.toInt() in 0..255 }) {
+            "Session lease contains an invalid tunnel IPv4 address"
+        }
+        require(ipv4Pattern.matches(gatewayIpv4) && gatewayIpv4.split('.').all { it.toInt() in 0..255 }) {
+            "Session lease contains an invalid gateway IPv4 address"
+        }
+        require(prefixLength == 32) { "Unsupported tunnel lease prefix length" }
+        require(mtu in 576..9000) { "Session lease contains an invalid MTU" }
+        require(leaseId.isNotBlank()) { "Session lease ID is missing" }
+        require(gatewayReady) { "Linux gateway sidecar is not connected; refusing to establish a default-route VPN" }
+        return TunnelNetworkConfig(tunnelIpv4, gatewayIpv4, prefixLength, mtu, leaseId, gatewayReady)
+    }
+
+    suspend fun ensureSessionNetwork(httpBaseUrl: String): SessionCredentials = withContext(Dispatchers.IO) {
+        val current = session ?: return@withContext bootstrapSession(httpBaseUrl)
+        if (current.network != null) return@withContext current
+        val url = URL("${httpBaseUrl.trimEnd('/')}/api/strata/session/join")
+        val preferredSlot = radioManager.activeSlots().firstOrNull() ?: 0
+        val conn = radioManager.openPinnedHttpConnection(preferredSlot, url).apply {
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+        }
+        val body = JSONObject().apply {
+            put("cid", current.cidHex)
+            put("token", current.token)
+        }
+        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+        val json = readJsonResponse(conn, "Session lease refresh")
+        attachExternalSession(current.cidHex, current.token, parseTunnelNetwork(json.optJSONObject("network")))
     }
 
     /**

@@ -38,6 +38,19 @@ jobs:
         env:
           STRATA_NO_AUTOSTART: '1'
         run: node --test tests/native-dual-link-bridge.test.ts
+      - name: Tunnel IPv4 lease allocator tests
+        id: lease_tests
+        env:
+          STRATA_NO_AUTOSTART: '1'
+        run: node --test tests/tunnel-ipv4-lease.test.ts
+      - name: Linux gateway IPC round-trip tests
+        id: gateway_tests
+        env:
+          STRATA_NO_AUTOSTART: '1'
+        run: node --test tests/gateway-ipc.test.ts
+      - name: Validate gateway deployment script syntax
+        id: gateway_script
+        run: bash -n scripts/gateway/configure-forwarding.sh && bash -n scripts/gateway/cleanup-forwarding.sh && bash -n scripts/gateway/test-netns.sh
       - name: Canonical Contract v1.1.0 live HTTP/WS/UDP tests
         id: contract_tests
         env:
@@ -55,6 +68,9 @@ jobs:
           OUT_BUILD: ${{ steps.build.outcome }}
           OUT_SERVER: ${{ steps.server_check.outcome }}
           OUT_BRIDGE: ${{ steps.bridge_tests.outcome }}
+          OUT_LEASES: ${{ steps.lease_tests.outcome }}
+          OUT_GATEWAY: ${{ steps.gateway_tests.outcome }}
+          OUT_GATEWAY_SCRIPT: ${{ steps.gateway_script.outcome }}
           OUT_CONTRACT: ${{ steps.contract_tests.outcome }}
           OUT_VERIFY: ${{ steps.verify_tests.outcome }}
         run: |
@@ -68,6 +84,9 @@ jobs:
               { id: "CI-WEB-2", name: "Production Vite Web Build", category: "web_build", provenance: "ci_unit", status: mapStatus(process.env.OUT_BUILD), detail: "npm run build", observedAtIso: now },
               { id: "CI-WEB-3", name: "Express/WS/UDP Server Syntax Check", category: "web_build", provenance: "ci_unit", status: mapStatus(process.env.OUT_SERVER), detail: "node --check server.ts", observedAtIso: now },
               { id: "SIM-BRIDGE-1", name: "Native Dual-Link Bridge Tests (Mocked Android WebView Bridge)", category: "native_bridge", provenance: "simulated", status: mapStatus(process.env.OUT_BRIDGE), detail: "tests/native-dual-link-bridge.test.ts (simulated host doubles)", observedAtIso: now },
+              { id: "CI-LEASE-1", name: "Session Tunnel IPv4 Lease Allocator Tests", category: "network_leases", provenance: "ci_unit", status: mapStatus(process.env.OUT_LEASES), detail: "tests/tunnel-ipv4-lease.test.ts (uniqueness, reuse, release, exhaustion)", observedAtIso: now },
+              { id: "CI-GW-1", name: "Linux Gateway Unix-Socket IPC Round-Trip Tests", category: "gateway_ipc", provenance: "ci_unit", status: mapStatus(process.env.OUT_GATEWAY), detail: "tests/gateway-ipc.test.ts (lease registration, packet forwarding, return routing)", observedAtIso: now },
+              { id: "CI-GW-2", name: "Gateway nftables Deployment Script Syntax", category: "gateway_deployment", provenance: "ci_unit", status: mapStatus(process.env.OUT_GATEWAY_SCRIPT), detail: "bash -n gateway configure, cleanup, and network-namespace test scripts", observedAtIso: now },
               { id: "CI-CONTRACT-1", name: "Canonical Contract v1.1.0 Live HTTP/WS/UDP Golden Vectors", category: "contract_v110", provenance: "ci_unit", status: mapStatus(process.env.OUT_CONTRACT), detail: "tests/strata-semantlink-contract.test.ts (6 golden vectors, XOR-FEC, PLI, sliding window)", observedAtIso: now },
               { id: "CI-VERIFY-1", name: "Verification Schema, Anti-Emulator Guard & Two-Device Receiver E2E", category: "two_device_e2e", provenance: "ci_unit", status: mapStatus(process.env.OUT_VERIFY), detail: "tests/verification-pipeline.test.ts", observedAtIso: now }
             ];
@@ -105,6 +124,12 @@ jobs:
         id: rust_build
         working-directory: native/rust-linux
         run: cargo build --release
+      - name: Privileged Linux network-namespace NAT and return-path integration
+        id: gateway_netns
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nftables conntrack iproute2
+          sudo bash scripts/gateway/test-netns.sh native/rust-linux/target/release/strata-native
       - name: Upload Linux binary artifact
         uses: actions/upload-artifact@v4
         with:
@@ -115,6 +140,7 @@ jobs:
         env:
           OUT_TEST: ${{ steps.rust_test.outcome }}
           OUT_BUILD: ${{ steps.rust_build.outcome }}
+          OUT_GATEWAY_NETNS: ${{ steps.gateway_netns.outcome }}
         run: |
           mkdir -p ci-checks
           node -e '
@@ -123,7 +149,8 @@ jobs:
             const mapStatus = (o) => (o === "success" ? "passed" : o === "skipped" ? "skipped" : "failed");
             const checks = [
               { id: "CI-RUST-1", name: "Rust Core Unit Tests (STRA v1, FEC, P-384/PQ, SemantLink v2)", category: "rust_core", provenance: "ci_unit", status: mapStatus(process.env.OUT_TEST), detail: "cargo test in native/rust-linux", observedAtIso: now },
-              { id: "CI-RUST-2", name: "Rust Release Binary Compilation (x86_64-unknown-linux-gnu)", category: "rust_core", provenance: "ci_unit", status: mapStatus(process.env.OUT_BUILD), detail: "cargo build --release -> strata-native", observedAtIso: now }
+              { id: "CI-RUST-2", name: "Rust Release Binary Compilation (x86_64-unknown-linux-gnu)", category: "rust_core", provenance: "ci_unit", status: mapStatus(process.env.OUT_BUILD), detail: "cargo build --release -> strata-native", observedAtIso: now },
+              { id: "CI-GW-3", name: "Two-Client Linux TUN + NAT + Return-Path Network Namespace Integration", category: "gateway_integration", provenance: "ci_integration", status: mapStatus(process.env.OUT_GATEWAY_NETNS), detail: "scripts/gateway/test-netns.sh: two independent lease addresses through TUN, nftables masquerade, upstream UDP echo, and Node IPC return path", observedAtIso: now }
             ];
             fs.writeFileSync("ci-checks/ci-rust-checks.json", JSON.stringify({ checks }, null, 2) + "\n");
           '

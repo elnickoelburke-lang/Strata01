@@ -7,14 +7,15 @@
 //! and writes decrypted return IPv4 packets straight back into `/dev/net/tun`.
 
 use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Mutex;
 use tokio::time::interval;
 
-use crate::bonding::{open_pinned_udp_socket, LinkRuntime};
+use crate::bonding::{open_pinned_udp_socket, LinkRuntime, TunnelNetworkConfig};
 use crate::crypto::{decrypt_payload_aes256_gcm, encrypt_payload_aes256_gcm};
 use crate::p384::{perform_p384_handshake_or_rotate, EpochKeyRing};
 use crate::wire::{decode_strata_frame, encode_strata_frame, FrameType, StrataFrameHeader, STRATA_VERSION};
@@ -62,6 +63,48 @@ mod linux_tun {
     }
 }
 
+fn run_ip(args: &[&str]) -> Result<(), String> {
+    let status = Command::new("ip").args(args).status()
+        .map_err(|e| format!("cannot execute ip command: {e}"))?;
+    if !status.success() {
+        return Err(format!("ip command failed: {}", args.join(" ")));
+    }
+    Ok(())
+}
+
+async fn preserve_http_control_routes(http_url: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(http_url).map_err(|e| format!("invalid HTTP control URL: {e}"))?;
+    let host = url.host_str().ok_or("HTTP control URL has no host")?;
+    let port = url.port_or_known_default().ok_or("HTTP control URL has no port")?;
+    let addresses = tokio::net::lookup_host((host, port)).await
+        .map_err(|e| format!("cannot resolve HTTP control host before TUN routing: {e}"))?;
+    let mut preserved = 0usize;
+    for address in addresses {
+        let IpAddr::V4(ip) = address.ip() else { continue; };
+        if ip.is_loopback() { continue; }
+        let ip_text = ip.to_string();
+        let output = Command::new("ip").args(["route", "get", &ip_text]).output()
+            .map_err(|e| format!("cannot inspect existing route to control host {ip}: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("no existing physical route to HTTP control host {ip}"));
+        }
+        let route = String::from_utf8_lossy(&output.stdout);
+        let words: Vec<&str> = route.split_whitespace().collect();
+        let dev = words.windows(2).find(|pair| pair[0] == "dev").map(|pair| pair[1])
+            .ok_or_else(|| format!("cannot determine physical route device for control host {ip}"))?;
+        let via = words.windows(2).find(|pair| pair[0] == "via").map(|pair| pair[1]);
+        let destination = format!("{ip}/32");
+        if let Some(gateway) = via {
+            run_ip(&["route", "replace", &destination, "via", gateway, "dev", dev])?;
+        } else {
+            run_ip(&["route", "replace", &destination, "dev", dev])?;
+        }
+        preserved += 1;
+    }
+    let _ = preserved;
+    Ok(())
+}
+
 /// Runs a complete bidirectional bonded tunnel session with:
 /// - Initial mutual ECDSA P-384 + ephemeral ECDH P-384 handshake (Epoch 1)
 /// - 10-second NAT keepalive probes on every physical radio NIC (`wwan0` + `eth1`)
@@ -77,7 +120,13 @@ pub async fn run_two_way_bonded_tunnel(
     cid_bytes: [u8; 8],
     token: &str,
     tun_name: &str,
+    network: &TunnelNetworkConfig,
 ) -> Result<(), String> {
+    network.validate()?;
+    if tun_name.is_empty() || tun_name.len() >= 16 ||
+        !tun_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-') {
+        return Err("Invalid Linux TUN interface name".into());
+    }
     let ring = Arc::new(Mutex::new(EpochKeyRing::generate(device_id)?));
     {
         let mut r = ring.lock().await;
@@ -165,8 +214,27 @@ pub async fn run_two_way_bonded_tunnel(
     #[cfg(target_os = "linux")]
     let tun_file_opt = match linux_tun::open_tun_device(tun_name) {
         Ok(f) => {
+            use std::process::Command;
+            let address = Command::new("ip")
+                .args(["addr", "replace", &format!("{}/32", network.tunnel_ipv4),
+                       "peer", &format!("{}/32", network.gateway_ipv4), "dev", tun_name])
+                .status()
+                .map_err(|e| format!("[TUN] Failed to configure leased address: {e}"))?;
+            if !address.success() {
+                return Err("[TUN] ip addr rejected the session lease configuration".into());
+            }
+            let link = Command::new("ip")
+                .args(["link", "set", "dev", tun_name, "mtu", &network.mtu.to_string(), "up"])
+                .status()
+                .map_err(|e| format!("[TUN] Failed to activate interface: {e}"))?;
+            if !link.success() {
+                return Err("[TUN] ip link rejected the leased MTU/interface configuration".into());
+            }
+            preserve_http_control_routes(http_url).await?;
+            run_ip(&["route", "add", "default", "dev", tun_name, "metric", "5"])?;
             println!(
-                "[TUN] Opened Linux L3 TUN `{tun_name}` (configure: `sudo ip addr add 10.88.0.2/24 dev {tun_name} && sudo ip link set {tun_name} mtu 1380 up`)"
+                "[TUN] Opened {tun_name} with leased address {}/32, peer {}/32, MTU {}; IPv4 default route uses the verified gateway and HTTP control-host routes remain pinned to the physical path.",
+                network.tunnel_ipv4, network.gateway_ipv4, network.mtu
             );
             Some(Arc::new(f))
         }
@@ -178,7 +246,11 @@ pub async fn run_two_way_bonded_tunnel(
     };
 
     #[cfg(not(target_os = "linux"))]
-    let _ = tun_name;
+    {
+        let _ = tun_name;
+        let _ = network;
+        return Err("The bonded TUN client currently requires Linux".into());
+    }
 
     for (slot_idx, sock) in sockets.iter().enumerate() {
         let rx_sock = sock.clone();

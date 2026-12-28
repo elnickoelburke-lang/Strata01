@@ -1,0 +1,28 @@
+[Unit]
+Description=Strata Linux TUN Gateway Sidecar
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=strata
+RuntimeDirectory=strata
+RuntimeDirectoryMode=0750
+EnvironmentFile=/etc/strata/gateway.env
+ExecStartPre=/usr/bin/bash /usr/local/lib/strata/configure-forwarding.sh
+ExecStart=/usr/local/bin/strata-native gateway --socket-path /run/strata/gateway.sock --tun-name ${STRATA_GATEWAY_TUN} --gateway-ipv4 ${STRATA_GATEWAY_IPV4} --pool-prefix 24 --mtu ${STRATA_GATEWAY_MTU}
+Restart=on-failure
+RestartSec=2
+ExecStopPost=/usr/bin/bash /usr/local/lib/strata/cleanup-forwarding.sh
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+DeviceAllow=/dev/net/tun rw
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/strata
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

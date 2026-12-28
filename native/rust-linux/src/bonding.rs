@@ -86,6 +86,44 @@ impl LinkRuntime {
 pub struct SessionBootstrapResponse {
     pub cid: String,
     pub token: String,
+    pub network: TunnelNetworkConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TunnelNetworkConfig {
+    #[serde(rename = "tunnelIpv4")]
+    pub tunnel_ipv4: String,
+    #[serde(rename = "gatewayIpv4")]
+    pub gateway_ipv4: String,
+    #[serde(rename = "prefixLength")]
+    pub prefix_length: u8,
+    pub mtu: u16,
+    #[serde(rename = "leaseId")]
+    pub lease_id: String,
+    #[serde(rename = "gatewayReady")]
+    pub gateway_ready: bool,
+}
+
+impl TunnelNetworkConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.tunnel_ipv4.parse::<std::net::Ipv4Addr>().is_err()
+            || self.gateway_ipv4.parse::<std::net::Ipv4Addr>().is_err() {
+            return Err("Session lease contains an invalid IPv4 address".into());
+        }
+        if self.prefix_length != 32 {
+            return Err("Unsupported tunnel lease prefix length (expected /32)".into());
+        }
+        if !(576..=9000).contains(&self.mtu) {
+            return Err("Session lease contains an invalid MTU".into());
+        }
+        if !self.gateway_ready {
+            return Err("Linux gateway sidecar is not connected; refusing to start tunnel".into());
+        }
+        if self.lease_id.trim().is_empty() {
+            return Err("Session lease ID is missing".into());
+        }
+        Ok(())
+    }
 }
 
 /// Creates a non-blocking Tokio UDP socket optionally pinned to a physical Linux interface
@@ -136,9 +174,45 @@ pub async fn bootstrap_http_session(http_url: &str) -> Result<SessionBootstrapRe
     if !resp.status().is_success() {
         return Err(format!("Concentrator returned HTTP {}", resp.status()));
     }
-    resp.json::<SessionBootstrapResponse>()
+    let response = resp.json::<SessionBootstrapResponse>()
         .await
-        .map_err(|e| format!("Invalid session JSON: {e}"))
+        .map_err(|e| format!("Invalid session JSON: {e}"))?;
+    response.network.validate()?;
+    Ok(response)
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionJoinResponse {
+    cid: String,
+    network: TunnelNetworkConfig,
+}
+
+/// Revalidates an existing session and retrieves its current tunnel lease.
+pub async fn join_http_session(
+    http_url: &str,
+    cid: &str,
+    token: &str,
+) -> Result<SessionBootstrapResponse, String> {
+    let client = reqwest::Client::new();
+    let url = format!("{}/api/strata/session/join", http_url.trim_end_matches('/'));
+    let resp = client.post(&url)
+        .json(&serde_json::json!({ "cid": cid, "token": token }))
+        .send().await
+        .map_err(|e| format!("HTTP session join failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Session join rejected with HTTP {}", resp.status()));
+    }
+    let joined = resp.json::<SessionJoinResponse>().await
+        .map_err(|e| format!("Invalid session join JSON: {e}"))?;
+    joined.network.validate()?;
+    if !joined.cid.eq_ignore_ascii_case(cid) {
+        return Err("Session join response did not match the requested CID".into());
+    }
+    Ok(SessionBootstrapResponse {
+        cid: joined.cid,
+        token: token.to_string(),
+        network: joined.network,
+    })
 }
 
 /// Probes all configured physical radio sockets concurrently over authenticated UDP.
@@ -725,4 +799,54 @@ pub async fn run_field_failover_demo(
         bulk_report.recommended_quant_bits
     );
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tunnel_network_config_tests {
+    use super::TunnelNetworkConfig;
+
+    fn valid_config() -> TunnelNetworkConfig {
+        TunnelNetworkConfig {
+            tunnel_ipv4: "10.88.0.10".into(),
+            gateway_ipv4: "10.88.0.1".into(),
+            prefix_length: 32,
+            mtu: 1380,
+            lease_id: "lease-test-01".into(),
+            gateway_ready: true,
+        }
+    }
+
+    #[test]
+    fn accepts_valid_session_lease() {
+        assert!(valid_config().validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_ipv4_addresses() {
+        let mut config = valid_config();
+        config.tunnel_ipv4 = "10.88.0.999".into();
+        assert!(config.validate().unwrap_err().contains("invalid IPv4"));
+    }
+
+    #[test]
+    fn rejects_unsupported_prefix_length() {
+        let mut config = valid_config();
+        config.prefix_length = 24;
+        assert!(config.validate().unwrap_err().contains("/32"));
+    }
+
+    #[test]
+    fn rejects_out_of_range_mtu() {
+        let mut config = valid_config();
+        config.mtu = 300;
+        assert!(config.validate().unwrap_err().contains("MTU"));
+    }
+
+    #[test]
+    fn rejects_missing_lease_identity() {
+        let mut config = valid_config();
+        config.lease_id = "  ".into();
+        assert!(config.validate().unwrap_err().contains("lease ID"));
+    }
 }

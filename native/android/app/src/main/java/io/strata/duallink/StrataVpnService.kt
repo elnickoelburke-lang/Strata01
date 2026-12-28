@@ -93,7 +93,7 @@ class StrataVpnService : VpnService() {
         }
         val notification = builder
             .setContentTitle("Strata Dual-Link Active")
-            .setContentText("Multi-radio bonded tunnel running (10.88.0.2/24)")
+            .setContentText("Multi-radio bonded tunnel starting")
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .setOngoing(true)
             .build()
@@ -116,33 +116,15 @@ class StrataVpnService : VpnService() {
 
     private fun startTunnel(httpUrl: String, udpHost: String, udpPort: Int) {
         stopTunnel()
-
-        val builder = Builder()
-            .setSession("Strata Two-Way Dual-Link Tunnel")
-            .addAddress("10.88.0.2", 24)
-            .addRoute("0.0.0.0", 0)
-            .setMtu(1380)
-
-        val pfd = builder.establish()
-        if (pfd == null) {
-            controller.notifyVpnStateChanged("error", "Android VpnService.Builder.establish() returned null")
-            stopForegroundCompat()
-            stopSelf()
-            return
-        }
-        tunInterface = pfd
-
         controller.ensureRadioMonitoringStarted()
         val rm = controller.radioManager
         val bonding = controller.engine
         bonding.vpnService = this
         val p384 = bonding.p384
 
-        controller.notifyVpnStateChanged("active")
-
         tunnelJob = scope.launch {
             val tunnelScope = this
-            val creds = runCatching { bonding.session ?: bonding.bootstrapSession(httpUrl) }
+            val creds = runCatching { bonding.ensureSessionNetwork(httpUrl) }
                 .onFailure { err ->
                     controller.notifyVpnStateChanged("error", "Session bootstrap failed: ${err.message}")
                 }
@@ -164,6 +146,27 @@ class StrataVpnService : VpnService() {
                 controller.notifyVpnStateChanged("error", "P-384 handshake failed: ${err.message}")
                 return@launch
             }
+
+            val lease = creds.network ?: run {
+                controller.notifyVpnStateChanged("error", "Session bootstrap did not provide a tunnel IPv4 lease")
+                stopForegroundCompat()
+                stopSelf()
+                return@launch
+            }
+            val builder = Builder()
+                .setSession("Strata Two-Way Dual-Link Tunnel")
+                .addAddress(lease.tunnelIpv4, lease.prefixLength)
+                .addRoute("0.0.0.0", 0)
+                .setMtu(lease.mtu)
+            val pfd = builder.establish()
+            if (pfd == null) {
+                controller.notifyVpnStateChanged("error", "Android VpnService.Builder.establish() returned null")
+                stopForegroundCompat()
+                stopSelf()
+                return@launch
+            }
+            tunInterface = pfd
+            controller.notifyVpnStateChanged("active")
 
             val remoteAddr = InetAddress.getByName(udpHost)
             val tunIn = FileInputStream(pfd.fileDescriptor)

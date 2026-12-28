@@ -37,6 +37,8 @@ import { StrataAuditLedger } from './src/security/auditLog.ts';
 import { StrataWebAuthnMfa } from './src/security/webauthnMfa.ts';
 import { decodeReedSolomon, encodeReedSolomon } from './src/protocol/reedSolomon.ts';
 import { StrataDeviceKeyRegistry } from './src/security/deviceKeyAuth.ts';
+import { isValidTunnelIpv4Packet, TunnelIpv4LeaseAllocator, type TunnelIpv4Lease } from './src/network/TunnelIpv4LeaseAllocator.ts';
+import { GatewayIpcClient } from './src/network/GatewayIpcClient.ts';
 import {
   createStripeCheckoutSession,
   getStripeBillingConfig,
@@ -211,6 +213,7 @@ interface IngestWindowSample {
 interface BondingSession {
   cid: string;
   token: string;
+  tunnelLease: TunnelIpv4Lease;
   createdAt: number;
   lastActivityAt: number;
   observedIps: Map<string, ObservedIpRecord>;
@@ -227,6 +230,7 @@ interface BondingSession {
   totalDuplicatesDeduped: number;
   totalReplaysRejected: number;
   seenFrameKeys: Set<string>;
+  seenTunnelPacketKeys: Set<string>;
   recentIngestWindow: IngestWindowSample[];
   highestSeqByStream: Map<number, number>;
   lastMeasuredRttMs: number;
@@ -236,6 +240,11 @@ interface BondingSession {
 }
 
 const sessions = new Map<string, BondingSession>();
+const tunnelLeaseAllocator = new TunnelIpv4LeaseAllocator(
+  process.env.STRATA_TUNNEL_POOL_CIDR || '10.88.0.0/24',
+  Number(process.env.STRATA_TUNNEL_MTU || 1380),
+  Number(process.env.STRATA_TUNNEL_RESERVED_HOSTS || 10)
+);
 
 // Enforce OpenSSL FIPS 140-3 boundary at startup when STRATA_REQUIRE_FIPS=true (fails closed).
 const FIPS_STATUS = initializeFipsBoundary();
@@ -458,6 +467,17 @@ function trackUdpPeerEndpoint(
  * Encrypts a return payload (e.g., IPv4 TUN response packet) with the session's active AES-256-GCM
  * key and bonds/mirrors it down across every live NAT-tracked UDP radio endpoint.
  */
+function isValidGatewayReturnPacket(packet: Uint8Array, expectedDestination: string): boolean {
+  if (packet.byteLength < 20 || (packet[0] >> 4) !== 4) return false;
+  const ihl = (packet[0] & 0x0f) * 4;
+  if (ihl < 20 || ihl > packet.byteLength) return false;
+  const totalLength = (packet[2] << 8) | packet[3];
+  if (totalLength !== packet.byteLength) return false;
+  const fragment = (packet[6] << 8) | packet[7];
+  if ((fragment & 0x3fff) !== 0) return false;
+  return Array.from(packet.subarray(16, 20)).join('.') === expectedDestination;
+}
+
 function dispatchReturnPacketToPeers(
   udpSock: dgram.Socket,
   session: BondingSession,
@@ -1036,6 +1056,7 @@ function pruneIdleSessions() {
           }
         }
       }
+      tunnelLeaseAllocator.release(cid);
       sessions.delete(cid);
     }
   }
@@ -1052,6 +1073,7 @@ function pruneIdleSessions() {
     if (oldestCid) {
       const oldest = sessions.get(oldestCid);
       if (oldest) cleanupSessionTimers(oldest);
+      tunnelLeaseAllocator.release(oldestCid);
       sessions.delete(oldestCid);
     }
   }
@@ -1061,6 +1083,7 @@ function createSession(initialIp: string): BondingSession {
   pruneIdleSessions();
   const cid = crypto.randomBytes(8).toString('hex');
   const token = crypto.randomBytes(32).toString('hex');
+  const tunnelLease = tunnelLeaseAllocator.allocate(cid);
   const now = Date.now();
 
   const observedIps = new Map<string, ObservedIpRecord>();
@@ -1075,6 +1098,7 @@ function createSession(initialIp: string): BondingSession {
   const session: BondingSession = {
     cid,
     token,
+    tunnelLease,
     createdAt: now,
     lastActivityAt: now,
     observedIps,
@@ -1098,6 +1122,7 @@ function createSession(initialIp: string): BondingSession {
     totalDuplicatesDeduped: 0,
     totalReplaysRejected: 0,
     seenFrameKeys: new Set(),
+    seenTunnelPacketKeys: new Set(),
     recentIngestWindow: [],
     highestSeqByStream: new Map(),
     lastMeasuredRttMs: 25,
@@ -1512,6 +1537,10 @@ function serializeSessionState(session: BondingSession) {
   const telemetry = computeSessionTelemetry(session);
   return {
     cid: session.cid,
+    network: {
+      ...session.tunnelLease,
+      leaseExpiresAt: session.lastActivityAt + SESSION_TTL_MS,
+    },
     contractVersion: CONTRACT_VERSION,
     createdAt: session.createdAt,
     lastActivityAt: session.lastActivityAt,
@@ -1569,6 +1598,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
   const bindPort = options.port !== undefined ? options.port : PORT;
   const bindUdpPort = options.udpPort !== undefined ? options.udpPort : UDP_PORT;
   const enableVite = options.enableVite !== undefined ? options.enableVite : true;
+  let gatewayIpc: GatewayIpcClient | null = null;
 
   const app = express();
   app.set('trust proxy', 1);
@@ -1885,7 +1915,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       auditLedger.append('DEVICE_KEY_VERIFIED', clientIp, null, authenticatedDevice);
     }
 
-    const session = createSession(clientIp);
+    let session: BondingSession;
+    try {
+      session = createSession(clientIp);
+    } catch (err) {
+      res.status(503).json({
+        error: err instanceof Error ? err.message : 'Unable to allocate tunnel IPv4 address',
+      });
+      return;
+    }
     auditLedger.append('SESSION_CREATED', clientIp, session.cid, {
       activeSessions: sessions.size,
       authenticatedDevice: authenticatedDevice?.keyPrefix ?? 'anonymous',
@@ -1894,6 +1932,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       cid: session.cid,
       token: session.token,
       clientIp,
+      network: {
+        ...session.tunnelLease,
+        leaseExpiresAt: session.lastActivityAt + SESSION_TTL_MS,
+        gatewayReady: gatewayIpc?.isConnected ?? false,
+      },
       serverTimeMs: Date.now(),
       authenticatedDevice,
     });
@@ -1912,16 +1955,45 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       res.status(401).json({ error: 'Invalid session credentials' });
       return;
     }
+    if (Date.now() - session.lastActivityAt > SESSION_TTL_MS) {
+      cleanupSessionTimers(session);
+      tunnelLeaseAllocator.release(cid);
+      sessions.delete(cid);
+      res.status(401).json({ error: 'Session expired; create a new session' });
+      return;
+    }
     const clientIp = getClientIp(req);
+    session.lastActivityAt = Date.now();
     recordIpObservation(session, clientIp, PathSlot.HTTP_FETCH);
     res.json({
       cid: session.cid,
       clientIp,
+      network: {
+        ...session.tunnelLease,
+        leaseExpiresAt: session.lastActivityAt + SESSION_TTL_MS,
+        gatewayReady: gatewayIpc?.isConnected ?? false,
+      },
       state: serializeSessionState(session),
     });
   });
 
-  // 3. Real RTT & Jitter Probe endpoint (no caching)
+  // 3. Gateway health is explicit; no synthetic success when the sidecar is absent.
+  app.get('/api/strata/gateway/status', (req, res) => {
+    const session = authenticateRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized session' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      connected: gatewayIpc?.isConnected ?? false,
+      queuedPacketDrops: gatewayIpc?.droppedPackets ?? 0,
+      tunnelIpv4: session.tunnelLease.tunnelIpv4,
+      mtu: session.tunnelLease.mtu,
+    });
+  });
+
+  // 4. Real RTT & Jitter Probe endpoint (no caching)
   app.get('/api/strata/probe/:pathSlot', (req, res) => {
     const session = authenticateRequest(req);
     if (!session) {
@@ -3253,8 +3325,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       ip.writeUInt16BE(seqNum & 0xffff, 4);
       ip[8] = 64; // TTL
       ip[9] = 17; // UDP
-      // Src: 10.88.0.2
-      ip[12] = 10; ip[13] = 88; ip[14] = 0; ip[15] = 2;
+      // Src: session-specific leased tunnel address
+      ip.set(session.tunnelLease.tunnelIpv4.split('.').map(Number), 12);
       // Dst: 10.88.0.1
       ip[16] = 10; ip[17] = 88; ip[18] = 0; ip[19] = 1;
       body.copy(ip, 20);
@@ -4670,6 +4742,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
 
   // Real Authenticated UDP4 Dual-Link Bonding Ingress (Native Rust/Linux + Android)
   const udpServer = dgram.createSocket('udp4');
+  gatewayIpc = new GatewayIpcClient(
+    process.env.STRATA_GATEWAY_SOCKET || '/run/strata/gateway.sock',
+    (cid, destinationIpv4, packet) => {
+      const session = sessions.get(cid);
+      if (!session || session.tunnelLease.tunnelIpv4 !== destinationIpv4 || packet.byteLength > session.tunnelLease.mtu) return;
+      if (!isValidGatewayReturnPacket(packet, session.tunnelLease.tunnelIpv4)) return;
+      dispatchReturnPacketToPeers(udpServer, session, TWO_WAY_TUN_STREAM_ID, packet, true);
+    }
+  );
+  gatewayIpc.connect();
   activeUdpSocketRef = udpServer;
   udpServer.on('error', (err) => {
     udpActive = false;
@@ -4729,20 +4811,26 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
           decodedPre.frame.pathSlot,
           decodedPre.frame.payload
         );
-        // Swap IPv4 src/dst (bytes 12..15 <-> 16..19) if valid IPv4 header and bond back down all live peers
-        const responseBuf = Buffer.from(clearIp);
-        if (responseBuf.byteLength >= 20 && (responseBuf[0] >> 4) === 4) {
-          const src = Buffer.from(responseBuf.subarray(12, 16));
-          responseBuf.copy(responseBuf, 12, 16, 20);
-          src.copy(responseBuf, 16);
+        // Only accept a well-formed, unfragmented IPv4 packet sourced from this session's lease.
+        if (clearIp.byteLength > session.tunnelLease.mtu || !isValidTunnelIpv4Packet(clearIp, session.tunnelLease.tunnelIpv4)) {
+          udpAuthFailures += 1;
+          return;
         }
-        dispatchReturnPacketToPeers(
-          udpServer,
-          session,
-          TWO_WAY_TUN_STREAM_ID,
-          new Uint8Array(responseBuf),
-          true
-        );
+        session.lastActivityAt = Date.now();
+        // Mirrored copies can arrive on different path slots; inject each logical packet once.
+        const tunnelPacketKey = `${verified.epoch}:${decodedPre.frame.globalSeq}`;
+        if (session.seenTunnelPacketKeys.has(tunnelPacketKey)) return;
+        while (session.seenTunnelPacketKeys.size >= 8192) {
+          const oldestKey = session.seenTunnelPacketKeys.values().next().value;
+          if (oldestKey === undefined) break;
+          session.seenTunnelPacketKeys.delete(oldestKey);
+        }
+        session.seenTunnelPacketKeys.add(tunnelPacketKey);
+
+        // Forward only through the privileged, lease-aware Linux gateway sidecar. No echo fallback.
+        if (!gatewayIpc?.sendPacket(session.cid, session.tunnelLease.tunnelIpv4, clearIp)) {
+          gatewayIpc?.connect();
+        }
       } catch {
         udpAuthFailures += 1;
         return;
@@ -4820,6 +4908,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
   const close = async () => {
     for (const s of sessions.values()) {
       cleanupSessionTimers(s);
+      tunnelLeaseAllocator.release(s.cid);
       for (const set of s.sockets.values()) {
         for (const ws of set) {
           try {
@@ -4830,6 +4919,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         }
       }
     }
+    gatewayIpc?.close();
     await new Promise<void>((resolve) => wss.close(() => resolve()));
     await new Promise<void>((resolve) => server.close(() => resolve()));
     try {

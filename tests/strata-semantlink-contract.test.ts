@@ -208,6 +208,45 @@ describe('Strata <-> SemantLink v2 Canonical Contract v1.1.0', () => {
     assert.equal(TEST_CID_HEX.length, 16);
   });
 
+  it('allocates distinct session tunnel addresses and returns the same lease on session join', async () => {
+    const firstResponse = await fetch(`${baseUrl}/api/strata/session`, { method: 'POST' });
+    const secondResponse = await fetch(`${baseUrl}/api/strata/session`, { method: 'POST' });
+    assert.equal(firstResponse.status, 200);
+    assert.equal(secondResponse.status, 200);
+
+    const first = (await firstResponse.json()) as {
+      cid: string;
+      token: string;
+      network: { tunnelIpv4: string; gatewayIpv4: string; prefixLength: number; mtu: number; leaseId: string; leaseExpiresAt: number };
+    };
+    const second = (await secondResponse.json()) as {
+      cid: string;
+      token: string;
+      network: { tunnelIpv4: string; gatewayIpv4: string; prefixLength: number; mtu: number; leaseId: string };
+    };
+
+    assert.notEqual(first.network.tunnelIpv4, second.network.tunnelIpv4);
+    assert.equal(first.network.gatewayIpv4, '10.88.0.1');
+    assert.equal(first.network.prefixLength, 32);
+    assert.equal(first.network.mtu, 1380);
+    assert.ok(first.network.leaseId.length > 0);
+    assert.ok(first.network.leaseExpiresAt > Date.now());
+
+    const joinResponse = await fetch(`${baseUrl}/api/strata/session/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cid: first.cid, token: first.token }),
+    });
+    assert.equal(joinResponse.status, 200);
+    const joined = (await joinResponse.json()) as {
+      network: { tunnelIpv4: string; leaseId: string };
+      state: { network: { tunnelIpv4: string; leaseId: string } };
+    };
+    assert.equal(joined.network.tunnelIpv4, first.network.tunnelIpv4);
+    assert.equal(joined.network.leaseId, first.network.leaseId);
+    assert.equal(joined.state.network.tunnelIpv4, first.network.tunnelIpv4);
+  });
+
   it('enforces streamId isolation (2..9 semantic, >=10 file/audio, 1 datagram) and protects semantic streams from 16-stream FIFO eviction', async () => {
     const sessRes = await fetch(`${baseUrl}/api/strata/session`, { method: 'POST' });
     assert.equal(sessRes.status, 200);
