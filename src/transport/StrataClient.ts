@@ -138,7 +138,7 @@ export interface TransferProgress {
 }
 
 export interface ClientSnapshot {
-  status: 'connecting' | 'connected' | 'error';
+  status: 'connecting' | 'connected' | 'error' | 'disconnected';
   errorMessage?: string;
   cid: string;
   token: string;
@@ -919,7 +919,7 @@ export class StrataTransportClient {
   }
 
   private recoverExpiredSession(reason: string): Promise<void> {
-    if (this.disposed) return Promise.resolve();
+    if (this.disposed || this.status === 'disconnected') return Promise.resolve();
     if (this.sessionRecoveryPromise) return this.sessionRecoveryPromise;
 
     this.logEvent('net', `${reason} — renewing concentrator session automatically`);
@@ -930,6 +930,30 @@ export class StrataTransportClient {
         this.sessionRecoveryPromise = null;
       });
     return this.sessionRecoveryPromise;
+  }
+
+  public disconnect() {
+    this.closeActiveSocketsAndTimers();
+    if (this.probeTimer !== null) {
+      window.clearInterval(this.probeTimer);
+      this.probeTimer = null;
+    }
+    if (this.statePollTimer !== null) {
+      window.clearInterval(this.statePollTimer);
+      this.statePollTimer = null;
+    }
+    for (const slot of [PathSlot.WS_PRIMARY, PathSlot.HTTP_FETCH, PathSlot.WS_SECONDARY] as PathSlot[]) {
+      this.paths[slot].connected = false;
+      this.paths[slot].rttMs = null;
+    }
+    if (this.nativeBridge.isAvailable()) this.stopNativeDualLink();
+    this.cid = '';
+    this.token = '';
+    this.serverState = null;
+    this.status = 'disconnected';
+    this.errorMessage = undefined;
+    this.logEvent('net', 'Strata connection closed by user');
+    this.emit();
   }
 
   public async connect(existing?: { cid: string; token: string }) {
