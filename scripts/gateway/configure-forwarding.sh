@@ -63,14 +63,14 @@ nft -f - <<NFT
 table inet $TABLE {
   chain forward {
     type filter hook forward priority filter; policy accept;
-    iifname "$TUN_IFACE" oifname "$UPLINK_IFACE" ip saddr $POOL_CIDR ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16, 100.64.0.0/10 } accept
-    iifname "$UPLINK_IFACE" oifname "$TUN_IFACE" ip daddr $POOL_CIDR ct state established,related accept
-    iifname "$TUN_IFACE" drop
-    oifname "$TUN_IFACE" drop
+    iifname "$TUN_IFACE" oifname "$UPLINK_IFACE" ip saddr $POOL_CIDR ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16, 100.64.0.0/10 } counter accept
+    iifname "$UPLINK_IFACE" oifname "$TUN_IFACE" ip daddr $POOL_CIDR ct state established,related counter accept
+    iifname "$TUN_IFACE" counter drop
+    oifname "$TUN_IFACE" counter drop
   }
   chain postrouting {
     type nat hook postrouting priority srcnat; policy accept;
-    oifname "$UPLINK_IFACE" ip saddr $POOL_CIDR masquerade
+    oifname "$UPLINK_IFACE" ip saddr $POOL_CIDR counter masquerade
   }
 }
 NFT
