@@ -47,8 +47,14 @@ export class StrataDeviceKeyRegistry {
       existing?.status === 'revoked' ? 'revoked' : entry.status;
 
     if (!existing && this.entriesByHash.size >= this.maxEntries) {
-      const oldest = this.entriesByHash.keys().next().value;
-      if (oldest) this.entriesByHash.delete(oldest);
+      // Never evict a revocation tombstone: doing so could make a later stale sync
+      // appear to reactivate a key that was already revoked.
+      const oldestActive = [...this.entriesByHash.entries()]
+        .find(([, record]) => record.status === 'active')?.[0];
+      if (!oldestActive) {
+        throw new Error('Device-key registry capacity exhausted; refusing to evict revocation records');
+      }
+      this.entriesByHash.delete(oldestActive);
     }
 
     const record: RegisteredDeviceKeyEntry = {
@@ -102,4 +108,24 @@ export class StrataDeviceKeyRegistry {
       totalSynced: this.entriesByHash.size,
     };
   }
+}
+
+
+/**
+ * Verify the separate fleet-administrator credential. A normal Strata session token
+ * is deliberately insufficient for fleet-wide key registration or revocation.
+ */
+export function verifyFleetAdminToken(
+  presentedToken: string,
+  configuredToken: string | undefined = process.env.STRATA_FLEET_ADMIN_TOKEN
+): boolean {
+  const expected = (configuredToken ?? '').trim();
+  const presented = presentedToken.trim();
+  if (expected.length < 32 || presented.length !== expected.length) {
+    return false;
+  }
+  const expectedBytes = Buffer.from(expected, 'utf8');
+  const presentedBytes = Buffer.from(presented, 'utf8');
+  return expectedBytes.length === presentedBytes.length &&
+    crypto.timingSafeEqual(expectedBytes, presentedBytes);
 }

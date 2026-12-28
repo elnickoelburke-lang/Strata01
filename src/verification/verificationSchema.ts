@@ -33,7 +33,8 @@ export interface VerificationCheckRecord {
     | 'physical_radio'
     | 'physical_failover'
     | 'physical_vpn'
-    | 'two_device_e2e';
+    | 'two_device_e2e'
+    | 'security';
   provenance: EvidenceProvenance;
   status: CheckStatus;
   durationMs?: number;

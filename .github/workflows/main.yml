@@ -48,6 +48,12 @@ jobs:
         env:
           STRATA_NO_AUTOSTART: '1'
         run: node --test tests/gateway-ipc.test.ts
+
+      - name: Fleet device-key authorization and revocation tests
+        id: security_tests
+        env:
+          STRATA_NO_AUTOSTART: '1'
+        run: node --test tests/device-key-auth.test.ts
       - name: Validate gateway deployment script syntax
         id: gateway_script
         run: bash -n scripts/gateway/configure-forwarding.sh && bash -n scripts/gateway/cleanup-forwarding.sh && bash -n scripts/gateway/test-netns.sh
@@ -70,6 +76,7 @@ jobs:
           OUT_BRIDGE: ${{ steps.bridge_tests.outcome }}
           OUT_LEASES: ${{ steps.lease_tests.outcome }}
           OUT_GATEWAY: ${{ steps.gateway_tests.outcome }}
+          OUT_SECURITY: ${{ steps.security_tests.outcome }}
           OUT_GATEWAY_SCRIPT: ${{ steps.gateway_script.outcome }}
           OUT_CONTRACT: ${{ steps.contract_tests.outcome }}
           OUT_VERIFY: ${{ steps.verify_tests.outcome }}
@@ -88,7 +95,8 @@ jobs:
               { id: "CI-GW-1", name: "Linux Gateway Unix-Socket IPC Round-Trip Tests", category: "gateway_ipc", provenance: "ci_unit", status: mapStatus(process.env.OUT_GATEWAY), detail: "tests/gateway-ipc.test.ts (lease registration, packet forwarding, return routing)", observedAtIso: now },
               { id: "CI-GW-2", name: "Gateway nftables Deployment Script Syntax", category: "gateway_deployment", provenance: "ci_unit", status: mapStatus(process.env.OUT_GATEWAY_SCRIPT), detail: "bash -n gateway configure, cleanup, and network-namespace test scripts", observedAtIso: now },
               { id: "CI-CONTRACT-1", name: "Canonical Contract v1.1.0 Live HTTP/WS/UDP Golden Vectors", category: "contract_v110", provenance: "ci_unit", status: mapStatus(process.env.OUT_CONTRACT), detail: "tests/strata-semantlink-contract.test.ts (6 golden vectors, XOR-FEC, PLI, sliding window)", observedAtIso: now },
-              { id: "CI-VERIFY-1", name: "Verification Schema, Anti-Emulator Guard & Two-Device Receiver E2E", category: "two_device_e2e", provenance: "ci_unit", status: mapStatus(process.env.OUT_VERIFY), detail: "tests/verification-pipeline.test.ts", observedAtIso: now }
+              { id: "CI-VERIFY-1", name: "Verification Schema, Anti-Emulator Guard & Two-Device Receiver E2E", category: "two_device_e2e", provenance: "ci_unit", status: mapStatus(process.env.OUT_VERIFY), detail: "tests/verification-pipeline.test.ts", observedAtIso: now },
+              { id: "SEC-KEY-1", name: "Fleet Device-Key Admin Authorization & Revocation", category: "security", provenance: "ci_unit", status: mapStatus(process.env.OUT_SECURITY), detail: "tests/device-key-auth.test.ts (separate admin token, terminal revocation, capacity)", observedAtIso: now }
             ];
             fs.writeFileSync("ci-checks/ci-web-checks.json", JSON.stringify({ checks }, null, 2) + "\n");
           '
