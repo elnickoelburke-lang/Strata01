@@ -26,6 +26,10 @@ import {
   type NativeDualLinkState,
   type SemantLinkConnectivityAdapter,
 } from './NativeDualLinkBridge';
+import {
+  reconcileServerIngestAck,
+  type ServerIngestAckPayload,
+} from './transferAckReconciler';
 
 export type RealSchedulerMode = 'stripe_fec' | 'min_rtt_fec' | 'mirror_redundant';
 
@@ -130,11 +134,21 @@ export interface TransferProgress {
   throughputMbps?: number;
   clientSha256?: string;
   serverSha256?: string;
+  reconstructedBytes?: number;
   fecRecoveredShards?: number;
   duplicatesIgnored?: number;
   missingSeqs?: number[];
   pathDistribution?: Record<number, number>;
   error?: string;
+}
+
+interface ActiveTransferTracker {
+  progress: TransferProgress;
+  onProgress: (p: TransferProgress) => void;
+  pendingWsAcks: number;
+  serverChunksReceived: number;
+  expectedChunks: number;
+  drainResolver: (() => void) | null;
 }
 
 export interface ClientSnapshot {
@@ -228,6 +242,7 @@ export class StrataTransportClient {
   private telemetryListeners = new Set<(telemetry: StrataTelemetryMessage) => void>();
   private pliListeners = new Set<(pli: StrataPliMessage) => void>();
   private binaryFrameListeners = new Set<(raw: Uint8Array, slot: PathSlot) => void>();
+  private activeTransferTrackers = new Map<number, ActiveTransferTracker>();
   private eventId = 1;
   private roundRobinCursor = 0;
 
@@ -1122,6 +1137,7 @@ export class StrataTransportClient {
             if (typeof msg.fecRecoveredSeq === 'number') {
               this.logEvent('fec', `Server reconstructed missing seq #${msg.fecRecoveredSeq} via XOR-FEC parity`);
             }
+            this.applyServerIngestAck(msg as ServerIngestAckPayload, true);
             this.emit();
           } else if (msgType === 'datagram') {
             void this.refreshServerState();
@@ -1359,7 +1375,57 @@ export class StrataTransportClient {
     return this.brain.getDispatchableSlots(this.paths, scheduler);
   }
 
-  private async transmitFrameOnPath(slot: PathSlot, binary: Uint8Array): Promise<boolean> {
+  private applyServerIngestAck(ack: ServerIngestAckPayload, isWsAck: boolean) {
+    const tracker = typeof ack.streamId === 'number' ? this.activeTransferTrackers.get(ack.streamId) : undefined;
+    const result = reconcileServerIngestAck({
+      ack,
+      isWsAck,
+      sessionCounters: this.serverState,
+      activeTransfer: tracker,
+    });
+
+    if (!tracker) return;
+
+    if (result.metricsChanged) {
+      tracker.onProgress({ ...tracker.progress });
+    }
+
+    if (
+      tracker.drainResolver &&
+      (tracker.pendingWsAcks === 0 || tracker.serverChunksReceived >= tracker.expectedChunks)
+    ) {
+      const resolve = tracker.drainResolver;
+      tracker.drainResolver = null;
+      resolve();
+    }
+  }
+
+  private waitForTransferAckDrain(streamId: number, maxWaitMs = 4000): Promise<void> {
+    const tracker = this.activeTransferTrackers.get(streamId);
+    if (!tracker) return Promise.resolve();
+    if (tracker.pendingWsAcks === 0 || tracker.serverChunksReceived >= tracker.expectedChunks) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (tracker.drainResolver === finish) {
+          tracker.drainResolver = null;
+        }
+        resolve();
+      }, maxWaitMs);
+      const finish = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      tracker.drainResolver = finish;
+    });
+  }
+
+  private async transmitFrameOnPath(
+    slot: PathSlot,
+    binary: Uint8Array,
+    trackedStreamId?: number
+  ): Promise<boolean> {
     const p = this.paths[slot];
     if (p.manuallySevered) return false;
 
@@ -1391,6 +1457,7 @@ export class StrataTransportClient {
         if (typeof ack.fecRecoveredSeq === 'number') {
           this.logEvent('fec', `Server reconstructed missing seq #${ack.fecRecoveredSeq} via XOR-FEC parity`);
         }
+        this.applyServerIngestAck(ack as ServerIngestAckPayload, false);
         return true;
       } catch {
         p.errors += 1;
@@ -1409,12 +1476,15 @@ export class StrataTransportClient {
       return false;
     }
 
+    const tracker = trackedStreamId !== undefined ? this.activeTransferTrackers.get(trackedStreamId) : undefined;
     try {
       const wireCopy = new Uint8Array(binary.byteLength);
       wireCopy.set(binary);
+      if (tracker) tracker.pendingWsAcks += 1;
       ws.send(wireCopy);
       return true;
     } catch {
+      if (tracker) tracker.pendingWsAcks = Math.max(0, tracker.pendingWsAcks - 1);
       p.errors += 1;
       this.brain.onPathFeedback(slot, p.rttMs, true);
       return false;
@@ -1811,6 +1881,8 @@ export class StrataTransportClient {
       paritySent: 0,
       mirrorsSent: 0,
       intentionallyDroppedOnPath0: 0,
+      fecRecoveredShards: 0,
+      duplicatesIgnored: 0,
       status: 'uploading',
       startedAt,
       clientSha256,
@@ -1843,93 +1915,60 @@ export class StrataTransportClient {
       return progress;
     }
 
-    this.logEvent(
-      'transfer',
-      `Started bonded transfer "${fileName}" (${(bytes.byteLength / 1024).toFixed(1)} KB, ${chunks.length} shards)`
-    );
+    this.activeTransferTrackers.set(streamId, {
+      progress,
+      onProgress: options.onProgress,
+      pendingWsAcks: 0,
+      serverChunksReceived: 0,
+      expectedChunks: chunks.length,
+      drainResolver: null,
+    });
 
-    const k = activeFecK >= 2 ? activeFecK : 1;
-    let blockId = 0;
+    try {
+      this.logEvent(
+        'transfer',
+        `Started bonded transfer "${fileName}" (${(bytes.byteLength / 1024).toFixed(1)} KB, ${chunks.length} shards)`
+      );
 
-    for (let i = 0; i < chunks.length; i += k) {
-      const blockChunks = chunks.slice(i, Math.min(chunks.length, i + k));
-      const actualK = blockChunks.length;
-      const useFecForBlock = activeFecK >= 2 && actualK >= 2;
-      const encodedBlock = useFecForBlock ? encodeFecBlock(blockId, blockChunks) : null;
+      const k = activeFecK >= 2 ? activeFecK : 1;
+      let blockId = 0;
 
-      const blockPromises: Promise<void>[] = [];
-      let lastDataSlot: PathSlot = PathSlot.WS_PRIMARY;
+      for (let i = 0; i < chunks.length; i += k) {
+        const blockChunks = chunks.slice(i, Math.min(chunks.length, i + k));
+        const actualK = blockChunks.length;
+        const useFecForBlock = activeFecK >= 2 && actualK >= 2;
+        const encodedBlock = useFecForBlock ? encodeFecBlock(blockId, blockChunks) : null;
 
-      for (let sIdx = 0; sIdx < actualK; sIdx++) {
-        const globalSeq = i + sIdx;
-        const chunkData = blockChunks[sIdx];
-        const active = this.getAvailablePaths(activeScheduler);
-        if (active.length === 0) {
-          progress.status = 'failed';
-          progress.error = 'All transport paths were severed during transfer';
-          options.onProgress({ ...progress });
-          return progress;
-        }
+        const blockPromises: Promise<void>[] = [];
+        let lastDataSlot: PathSlot = PathSlot.WS_PRIMARY;
 
-        const chosenSlot =
-          activeScheduler === 'min_rtt_fec'
-            ? active[0]
-            : active[(globalSeq + this.roundRobinCursor) % active.length];
-        lastDataSlot = chosenSlot;
+        for (let sIdx = 0; sIdx < actualK; sIdx++) {
+          const globalSeq = i + sIdx;
+          const chunkData = blockChunks[sIdx];
+          const active = this.getAvailablePaths(activeScheduler);
+          if (active.length === 0) {
+            progress.status = 'failed';
+            progress.error = 'All transport paths were severed during transfer';
+            options.onProgress({ ...progress });
+            return progress;
+          }
 
-        if (options.dropOneShardPerBlockOnPath0 && useFecForBlock && sIdx === 0) {
-          progress.intentionallyDroppedOnPath0 += 1;
-          progress.sentChunks += 1;
-          continue;
-        }
+          const chosenSlot =
+            activeScheduler === 'min_rtt_fec'
+              ? active[0]
+              : active[(globalSeq + this.roundRobinCursor) % active.length];
+          lastDataSlot = chosenSlot;
 
-        const frame = encodeStrataFrame({
-          version: 1,
-          type: FrameType.DATA,
-          pathSlot: chosenSlot,
-          flags: useFecForBlock ? 0x02 : 0,
-          cidHex: this.cid,
-          streamId,
-          globalSeq,
-          blockId,
-          fecK: useFecForBlock ? actualK : 0,
-          shardIndex: sIdx,
-          originalLen: chunkData.byteLength,
-          payload: chunkData,
-        });
-
-        blockPromises.push(
-          this.transmitFrameOnPath(chosenSlot, frame).then(async (ok) => {
-            if (!ok) {
-              const fallback = this.getAvailablePaths(activeScheduler).find((p) => p !== chosenSlot);
-              if (fallback !== undefined) {
-                const retryFrame = encodeStrataFrame({
-                  version: 1,
-                  type: FrameType.DATA,
-                  pathSlot: fallback,
-                  flags: useFecForBlock ? 0x02 : 0,
-                  cidHex: this.cid,
-                  streamId,
-                  globalSeq,
-                  blockId,
-                  fecK: useFecForBlock ? actualK : 0,
-                  shardIndex: sIdx,
-                  originalLen: chunkData.byteLength,
-                  payload: chunkData,
-                });
-                await this.transmitFrameOnPath(fallback, retryFrame);
-              }
-            }
+          if (options.dropOneShardPerBlockOnPath0 && useFecForBlock && sIdx === 0) {
+            progress.intentionallyDroppedOnPath0 += 1;
             progress.sentChunks += 1;
-          })
-        );
+            continue;
+          }
 
-        if (activeScheduler === 'mirror_redundant' && active.length >= 2) {
-          const mirrorSlot = active.find((p) => p !== chosenSlot)!;
-          const dupFrame = encodeStrataFrame({
+          const frame = encodeStrataFrame({
             version: 1,
-            type: FrameType.MIRROR_DUP,
-            pathSlot: mirrorSlot,
+            type: FrameType.DATA,
+            pathSlot: chosenSlot,
             flags: useFecForBlock ? 0x02 : 0,
             cidHex: this.cid,
             streamId,
@@ -1940,84 +1979,133 @@ export class StrataTransportClient {
             originalLen: chunkData.byteLength,
             payload: chunkData,
           });
-          progress.mirrorsSent += 1;
-          blockPromises.push(this.transmitFrameOnPath(mirrorSlot, dupFrame).then(() => undefined));
+
+          blockPromises.push(
+            this.transmitFrameOnPath(chosenSlot, frame, streamId).then(async (ok) => {
+              if (!ok) {
+                const fallback = this.getAvailablePaths(activeScheduler).find((p) => p !== chosenSlot);
+                if (fallback !== undefined) {
+                  const retryFrame = encodeStrataFrame({
+                    version: 1,
+                    type: FrameType.DATA,
+                    pathSlot: fallback,
+                    flags: useFecForBlock ? 0x02 : 0,
+                    cidHex: this.cid,
+                    streamId,
+                    globalSeq,
+                    blockId,
+                    fecK: useFecForBlock ? actualK : 0,
+                    shardIndex: sIdx,
+                    originalLen: chunkData.byteLength,
+                    payload: chunkData,
+                  });
+                  await this.transmitFrameOnPath(fallback, retryFrame, streamId);
+                }
+              }
+              progress.sentChunks += 1;
+            })
+          );
+
+          if (activeScheduler === 'mirror_redundant' && active.length >= 2) {
+            const mirrorSlot = active.find((p) => p !== chosenSlot)!;
+            const dupFrame = encodeStrataFrame({
+              version: 1,
+              type: FrameType.MIRROR_DUP,
+              pathSlot: mirrorSlot,
+              flags: useFecForBlock ? 0x02 : 0,
+              cidHex: this.cid,
+              streamId,
+              globalSeq,
+              blockId,
+              fecK: useFecForBlock ? actualK : 0,
+              shardIndex: sIdx,
+              originalLen: chunkData.byteLength,
+              payload: chunkData,
+            });
+            progress.mirrorsSent += 1;
+            blockPromises.push(this.transmitFrameOnPath(mirrorSlot, dupFrame, streamId).then(() => undefined));
+          }
         }
+
+        if (encodedBlock) {
+          const active = this.getAvailablePaths(activeScheduler);
+          if (active.length > 0) {
+            const paritySlot = active.find((p) => p !== lastDataSlot) ?? active[0];
+            const parityFrame = encodeStrataFrame({
+              version: 1,
+              type: FrameType.FEC_PARITY,
+              pathSlot: paritySlot,
+              flags: 0x02,
+              cidHex: this.cid,
+              streamId,
+              globalSeq: i,
+              blockId,
+              fecK: actualK,
+              shardIndex: actualK,
+              originalLen: encodedBlock.parityShard.byteLength,
+              payload: encodedBlock.parityShard,
+            });
+            progress.paritySent += 1;
+            blockPromises.push(this.transmitFrameOnPath(paritySlot, parityFrame, streamId).then(() => undefined));
+          }
+        }
+
+        await Promise.all(blockPromises);
+        options.onProgress({ ...progress });
+        blockId += 1;
       }
 
-      if (encodedBlock) {
-        const active = this.getAvailablePaths(activeScheduler);
-        if (active.length > 0) {
-          const paritySlot = active.find((p) => p !== lastDataSlot) ?? active[0];
-          const parityFrame = encodeStrataFrame({
-            version: 1,
-            type: FrameType.FEC_PARITY,
-            pathSlot: paritySlot,
-            flags: 0x02,
-            cidHex: this.cid,
-            streamId,
-            globalSeq: i,
-            blockId,
-            fecK: actualK,
-            shardIndex: actualK,
-            originalLen: encodedBlock.parityShard.byteLength,
-            payload: encodedBlock.parityShard,
-          });
-          progress.paritySent += 1;
-          blockPromises.push(this.transmitFrameOnPath(paritySlot, parityFrame).then(() => undefined));
-        }
-      }
-
-      await Promise.all(blockPromises);
+      progress.status = 'finalizing';
       options.onProgress({ ...progress });
-      blockId += 1;
+      await this.waitForTransferAckDrain(streamId, 4000);
+
+      const finRes = await fetch(`/api/strata/stream/${streamId}/finalize`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-strata-cid': this.cid,
+          Authorization: `Bearer ${this.token}`,
+        },
+      });
+      const finData = await finRes.json();
+
+      const finishedAt = performance.now();
+      const elapsedMs = Math.max(1, Math.round(finishedAt - startedAt));
+      const throughputMbps = Math.round(((bytes.byteLength * 8) / (elapsedMs / 1000) / 1_000_000) * 100) / 100;
+
+      progress.finishedAt = finishedAt;
+      progress.elapsedMs = elapsedMs;
+      progress.throughputMbps = throughputMbps;
+      progress.serverSha256 = finData.serverSha256;
+      progress.reconstructedBytes = finData.reconstructedBytes ?? finData.totalBytes;
+      progress.fecRecoveredShards = finData.fecRecoveredShards ?? 0;
+      progress.duplicatesIgnored = finData.duplicatesIgnored ?? 0;
+      progress.missingSeqs = finData.missingSeqs ?? [];
+      progress.pathDistribution = finData.pathDistribution ?? {};
+      progress.status = finData.verified ? 'verified' : 'failed';
+      if (!finData.verified) {
+        progress.error =
+          finData.missingSeqs?.length > 0
+            ? `Missing ${finData.missingSeqs.length} shard(s) — enable FEC or keep a backup path open`
+            : finData.reconstructedBytes !== undefined && finData.reconstructedBytes !== bytes.byteLength
+              ? `Reconstructed byte count mismatch (${finData.reconstructedBytes} vs ${bytes.byteLength} B)`
+              : 'SHA-256 verification mismatch';
+      }
+
+      this.logEvent(
+        'transfer',
+        finData.verified
+          ? `SHA-256 verified "${fileName}" (${throughputMbps} Mbps · ${progress.fecRecoveredShards} FEC recovered)`
+          : `Transfer "${fileName}" incomplete (${progress.missingSeqs?.length ?? 0} shards missing)`
+      );
+
+      await Promise.all([this.refreshServerState(), this.refreshServerIntrospection()]);
+      options.onProgress({ ...progress });
+      this.emit();
+      return progress;
+    } finally {
+      this.activeTransferTrackers.delete(streamId);
     }
-
-    progress.status = 'finalizing';
-    options.onProgress({ ...progress });
-    await new Promise((r) => setTimeout(r, 120));
-
-    const finRes = await fetch(`/api/strata/stream/${streamId}/finalize`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-strata-cid': this.cid,
-        Authorization: `Bearer ${this.token}`,
-      },
-    });
-    const finData = await finRes.json();
-
-    const finishedAt = performance.now();
-    const elapsedMs = Math.max(1, Math.round(finishedAt - startedAt));
-    const throughputMbps = Math.round(((bytes.byteLength * 8) / (elapsedMs / 1000) / 1_000_000) * 100) / 100;
-
-    progress.finishedAt = finishedAt;
-    progress.elapsedMs = elapsedMs;
-    progress.throughputMbps = throughputMbps;
-    progress.serverSha256 = finData.serverSha256;
-    progress.fecRecoveredShards = finData.fecRecoveredShards ?? 0;
-    progress.duplicatesIgnored = finData.duplicatesIgnored ?? 0;
-    progress.missingSeqs = finData.missingSeqs ?? [];
-    progress.pathDistribution = finData.pathDistribution ?? {};
-    progress.status = finData.verified ? 'verified' : 'failed';
-    if (!finData.verified) {
-      progress.error =
-        finData.missingSeqs?.length > 0
-          ? `Missing ${finData.missingSeqs.length} shard(s) — enable FEC or keep a backup path open`
-          : 'SHA-256 verification mismatch';
-    }
-
-    this.logEvent(
-      'transfer',
-      finData.verified
-        ? `SHA-256 verified "${fileName}" (${throughputMbps} Mbps · ${progress.fecRecoveredShards} FEC recovered)`
-        : `Transfer "${fileName}" incomplete (${progress.missingSeqs?.length ?? 0} shards missing)`
-    );
-
-    await Promise.all([this.refreshServerState(), this.refreshServerIntrospection()]);
-    options.onProgress({ ...progress });
-    this.emit();
-    return progress;
   }
 
   /**

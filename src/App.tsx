@@ -11,6 +11,10 @@ import {
   StrataTransportClient,
   TransferProgress,
 } from './transport/StrataClient';
+import {
+  executeOverviewDataTransfer,
+  type OverviewTransmissionState,
+} from './transport/overviewTransfer';
 import { LiveTunnelView } from './components/LiveTunnelView';
 import { PhoneHandoffView } from './components/PhoneHandoffView';
 import { NativeKitView } from './components/NativeKitView';
@@ -39,6 +43,10 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<ClientSnapshot>(() => clientRef.current!.getSnapshot());
   const [dropFaultTest, setDropFaultTest] = useState<boolean>(true);
   const [activeTransfer, setActiveTransfer] = useState<TransferProgress | null>(null);
+  const [overviewTransfer, setOverviewTransfer] = useState<OverviewTransmissionState>({
+    status: 'idle',
+  });
+  const overviewTransferInFlightRef = useRef<boolean>(false);
   const [selfTestResults, setSelfTestResults] = useState<SelfTestCheckResult[]>([]);
   const [runningSelfTest, setRunningSelfTest] = useState<boolean>(false);
   const [hardValidationResults, setHardValidationResults] = useState<SelfTestCheckResult[]>([]);
@@ -74,6 +82,18 @@ export default function App() {
       kind,
       dropOneShardPerBlockOnPath0: dropFaultTest && snapshot.fecBlockK >= 2,
       onProgress: (p) => setActiveTransfer({ ...p }),
+    });
+  };
+
+  const handleOverviewSendData = async () => {
+    const client = clientRef.current;
+    const liveSnapshot = client ? client.getSnapshot() : snapshot;
+    await executeOverviewDataTransfer({
+      client,
+      snapshot: liveSnapshot,
+      inFlightRef: overviewTransferInFlightRef,
+      onStateChange: setOverviewTransfer,
+      onActiveTransferProgress: setActiveTransfer,
     });
   };
 
@@ -380,11 +400,12 @@ export default function App() {
                 <div className="flex flex-col sm:flex-row gap-3">
                   <button
                     type="button"
-                    onClick={() => setTab('tunnel')}
-                    disabled={snapshot.status !== 'connected'}
-                    className="min-h-[44px] rounded-xl bg-[#2563EB] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#1D4ED8] transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                    onClick={() => void handleOverviewSendData()}
+                    disabled={overviewTransfer.status === 'sending'}
+                    aria-busy={overviewTransfer.status === 'sending'}
+                    className="min-h-[44px] rounded-xl bg-[#2563EB] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#1D4ED8] transition-colors whitespace-nowrap cursor-pointer disabled:cursor-wait disabled:opacity-60"
                   >
-                    Send data
+                    {overviewTransfer.status === 'sending' ? 'Sending data…' : 'Send data'}
                   </button>
                   <button
                     type="button"
@@ -407,6 +428,53 @@ export default function App() {
                   </span>
                 </div>
               </div>
+
+              {overviewTransfer.status !== 'idle' && (
+                <div
+                  role={overviewTransfer.status === 'failed' ? 'alert' : 'status'}
+                  aria-live="polite"
+                  className={`mt-5 rounded-xl border px-4 py-3 text-sm ${
+                    overviewTransfer.status === 'verified'
+                      ? 'border-emerald-200 bg-emerald-50/70 text-emerald-900'
+                      : overviewTransfer.status === 'failed'
+                        ? 'border-rose-200 bg-rose-50 text-rose-900'
+                        : 'border-[#2563EB]/25 bg-blue-50/60 text-slate-800'
+                  }`}
+                >
+                  {overviewTransfer.status === 'sending' && (
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                      <span className="font-medium">
+                        Transmitting {(overviewTransfer.totalBytes / 1024).toFixed(0)} KB via Strata
+                        transport…
+                      </span>
+                      <span className="text-xs font-mono tabular-nums text-slate-600">
+                        {overviewTransfer.sentChunks}/{overviewTransfer.totalChunks} chunks
+                      </span>
+                    </div>
+                  )}
+
+                  {overviewTransfer.status === 'verified' && (
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5">
+                      <span className="font-medium">
+                        ● Transmission verified (Stream #{overviewTransfer.streamId} ·{' '}
+                        {(overviewTransfer.totalBytes / 1024).toFixed(0)} KB)
+                      </span>
+                      <span className="text-xs font-mono tabular-nums text-emerald-800">
+                        {Math.round(overviewTransfer.durationMs)} ms ·{' '}
+                        {overviewTransfer.throughputMbps.toFixed(2)} Mbps · SHA-256{' '}
+                        {overviewTransfer.serverSha256.slice(0, 10)}…
+                      </span>
+                    </div>
+                  )}
+
+                  {overviewTransfer.status === 'failed' && (
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                      <span className="font-medium">✖ Transmission failed</span>
+                      <span className="text-xs text-rose-800">{overviewTransfer.error}</span>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {snapshot.status === 'error' && (

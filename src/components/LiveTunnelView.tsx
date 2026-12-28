@@ -551,7 +551,14 @@ export const LiveTunnelView: React.FC<LiveTunnelViewProps> = ({
                     Server Rx Split: Path 0 ({activeTransfer.pathDistribution[0] || 0}) · Path 1 (
                     {activeTransfer.pathDistribution[1] || 0}) · Path 2 ({activeTransfer.pathDistribution[2] || 0})
                   </span>
-                  {activeTransfer.elapsedMs && <span>Elapsed: {activeTransfer.elapsedMs} ms</span>}
+                  <span className="flex items-center gap-3">
+                    {activeTransfer.reconstructedBytes !== undefined && (
+                      <span>
+                        Reconstructed: {activeTransfer.reconstructedBytes.toLocaleString()} / {activeTransfer.totalBytes.toLocaleString()} B
+                      </span>
+                    )}
+                    {activeTransfer.elapsedMs && <span>Elapsed: {activeTransfer.elapsedMs} ms</span>}
+                  </span>
                 </div>
               )}
 

@@ -67,6 +67,16 @@ jobs:
         env:
           STRATA_NO_AUTOSTART: '1'
         run: node --test tests/verification-pipeline.test.ts
+      - name: Overview Send data in-place transmission regression tests
+        id: overview_tests
+        env:
+          STRATA_NO_AUTOSTART: '1'
+        run: node --test tests/overview-send-data.test.ts
+      - name: 4 MiB binary transfer, k=3 XOR-FEC recovery & live counter reconciliation tests
+        id: fec4mb_tests
+        env:
+          STRATA_NO_AUTOSTART: '1'
+        run: node --test tests/transfer-4mb-fec-recovery.test.ts
       - name: Emit machine-readable CI web/contract checks JSON
         if: always()
         env:
@@ -80,6 +90,8 @@ jobs:
           OUT_GATEWAY_SCRIPT: ${{ steps.gateway_script.outcome }}
           OUT_CONTRACT: ${{ steps.contract_tests.outcome }}
           OUT_VERIFY: ${{ steps.verify_tests.outcome }}
+          OUT_OVERVIEW: ${{ steps.overview_tests.outcome }}
+          OUT_FEC4MB: ${{ steps.fec4mb_tests.outcome }}
         run: |
           mkdir -p ci-checks
           node -e '
@@ -96,6 +108,8 @@ jobs:
               { id: "CI-GW-2", name: "Gateway nftables Deployment Script Syntax", category: "gateway_deployment", provenance: "ci_unit", status: mapStatus(process.env.OUT_GATEWAY_SCRIPT), detail: "bash -n gateway configure, cleanup, and network-namespace test scripts", observedAtIso: now },
               { id: "CI-CONTRACT-1", name: "Canonical Contract v1.1.0 Live HTTP/WS/UDP Golden Vectors", category: "contract_v110", provenance: "ci_unit", status: mapStatus(process.env.OUT_CONTRACT), detail: "tests/strata-semantlink-contract.test.ts (6 golden vectors, XOR-FEC, PLI, sliding window)", observedAtIso: now },
               { id: "CI-VERIFY-1", name: "Verification Schema, Anti-Emulator Guard & Two-Device Receiver E2E", category: "two_device_e2e", provenance: "ci_unit", status: mapStatus(process.env.OUT_VERIFY), detail: "tests/verification-pipeline.test.ts", observedAtIso: now },
+              { id: "CI-UI-1", name: "Overview Send Data In-Place Transmission Regression Suite", category: "web_build", provenance: "ci_unit", status: mapStatus(process.env.OUT_OVERVIEW), detail: "tests/overview-send-data.test.ts (stays on Overview, invokes real transport, guards duplicates, honest failures)", observedAtIso: now },
+              { id: "CI-FEC-4MB", name: "4 MiB Binary Transfer, k=3 XOR-FEC Recovery & Live Counter Reconciliation", category: "contract_v110", provenance: "ci_unit", status: mapStatus(process.env.OUT_FEC4MB), detail: "tests/transfer-4mb-fec-recovery.test.ts (4,194,304 B, 85/256 withheld shards rebuilt, bit-exact SHA-256, live FEC & dedup counters)", observedAtIso: now },
               { id: "SEC-KEY-1", name: "Fleet Device-Key Admin Authorization & Revocation", category: "security", provenance: "ci_unit", status: mapStatus(process.env.OUT_SECURITY), detail: "tests/device-key-auth.test.ts (separate admin token, terminal revocation, capacity)", observedAtIso: now }
             ];
             fs.writeFileSync("ci-checks/ci-web-checks.json", JSON.stringify({ checks }, null, 2) + "\n");

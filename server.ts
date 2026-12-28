@@ -1253,6 +1253,11 @@ interface IngestResult {
   duplicate?: boolean;
   replayed?: boolean;
   fecRecoveredSeq?: number | null;
+  streamChunksReceived?: number;
+  streamFecRecoveredShards?: number;
+  streamDuplicatesIgnored?: number;
+  sessionTotalFecRecovered?: number;
+  sessionTotalDuplicatesDeduped?: number;
   clientIp?: string;
   serverTimeMs?: number;
 }
@@ -1493,6 +1498,11 @@ function ingestBinaryFrame(
     pathSlot,
     duplicate,
     fecRecoveredSeq,
+    streamChunksReceived: stream.chunks.size,
+    streamFecRecoveredShards: stream.fecRecoveredShards,
+    streamDuplicatesIgnored: stream.duplicatesIgnored,
+    sessionTotalFecRecovered: session.totalFecRecovered,
+    sessionTotalDuplicatesDeduped: session.totalDuplicatesDeduped,
     clientIp,
     serverTimeMs: now,
   };
@@ -2160,6 +2170,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     stream.clientSha256 = /^[0-9a-f]{64}$/.test(clientSha256) ? clientSha256 : '';
     stream.chunks.clear();
     stream.fecBlocks.clear();
+    stream.framesReceived = 0;
+    stream.duplicatesIgnored = 0;
+    stream.fecRecoveredShards = 0;
+    stream.pathDistribution = { 0: 0, 1: 0, 2: 0 };
     stream.finalizedBuffer = null;
     stream.serverSha256 = null;
     stream.verified = null;
@@ -2320,7 +2334,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
 
     const combined = Buffer.concat(orderedBuffers);
     const serverSha256 = crypto.createHash('sha256').update(combined).digest('hex');
-    const verified = stream.clientSha256 ? serverSha256 === stream.clientSha256 : true;
+    const bytesMatch = stream.expectedBytes > 0 ? combined.byteLength === stream.expectedBytes : true;
+    const hashMatch = stream.clientSha256 ? serverSha256 === stream.clientSha256 : true;
+    const verified = bytesMatch && hashMatch;
 
     stream.finalizedBuffer = combined;
     stream.serverSha256 = serverSha256;
@@ -2331,6 +2347,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       verified,
       streamId,
       fileName: stream.fileName,
+      expectedBytes: stream.expectedBytes,
+      reconstructedBytes: combined.byteLength,
       totalBytes: combined.byteLength,
       chunksReceived: stream.chunks.size,
       expectedChunks: stream.expectedChunks,

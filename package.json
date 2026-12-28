@@ -13,11 +13,13 @@
     "test:bridge": "STRATA_NO_AUTOSTART=1 node --test tests/native-dual-link-bridge.test.ts",
     "test:contract": "STRATA_NO_AUTOSTART=1 node --test tests/strata-semantlink-contract.test.ts",
     "test:verification": "STRATA_NO_AUTOSTART=1 node --test tests/verification-pipeline.test.ts",
-    "test:all": "STRATA_NO_AUTOSTART=1 node --test tests/native-dual-link-bridge.test.ts tests/strata-semantlink-contract.test.ts tests/verification-pipeline.test.ts tests/tunnel-ipv4-lease.test.ts tests/gateway-ipc.test.ts tests/device-key-auth.test.ts",
+    "test:all": "STRATA_NO_AUTOSTART=1 node --test tests/native-dual-link-bridge.test.ts tests/strata-semantlink-contract.test.ts tests/verification-pipeline.test.ts tests/tunnel-ipv4-lease.test.ts tests/gateway-ipc.test.ts tests/device-key-auth.test.ts tests/overview-send-data.test.ts tests/transfer-4mb-fec-recovery.test.ts",
     "verify:report": "node scripts/verification/generate-report.ts",
     "test:leases": "STRATA_NO_AUTOSTART=1 node --test tests/tunnel-ipv4-lease.test.ts",
     "test:gateway": "STRATA_NO_AUTOSTART=1 node --test tests/gateway-ipc.test.ts",
-    "test:security": "STRATA_NO_AUTOSTART=1 node --test tests/device-key-auth.test.ts"
+    "test:security": "STRATA_NO_AUTOSTART=1 node --test tests/device-key-auth.test.ts",
+    "test:overview": "STRATA_NO_AUTOSTART=1 node --test tests/overview-send-data.test.ts",
+    "test:fec4mb": "STRATA_NO_AUTOSTART=1 node --test tests/transfer-4mb-fec-recovery.test.ts"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
