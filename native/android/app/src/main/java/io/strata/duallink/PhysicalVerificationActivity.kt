@@ -355,26 +355,33 @@ class PhysicalVerificationActivity : Activity(), StrataDualLinkController.EventL
                 startVpnAuditTunnel()
             } else {
                 controller.notifyVpnPermissionDenied()
-                val fallbackVerified =
-                    controller.connectionState in setOf("connected", "degraded") &&
-                    controller.radioManager.activeSlots().isNotEmpty()
-                runner.recordVpnAudit(
-                    outcome = "denied",
-                    tunEstablished = false,
-                    safeFallbackVerified = fallbackVerified,
-                    detail = if (fallbackVerified) {
-                        "User declined VpnService consent; an established HTTPS Dual-Radio session remains available."
-                    } else {
-                        "User declined VpnService consent, but an established HTTPS Dual-Radio fallback was not verified. Run Step 1 first."
-                    },
-                )
-                appendLog(
-                    if (fallbackVerified) {
-                        "VPN consent DENIED — established HTTPS Dual-Radio fallback confirmed."
-                    } else {
-                        "VPN consent DENIED — fallback not verified. Run Step 1 and repeat this audit."
+                appendLog("VPN consent denied. Probing HTTPS Dual-Radio to verify the fallback...")
+                controller.probeRadios { result ->
+                    runOnUiThread {
+                        val probeSucceeded = result.getOrNull()?.optBoolean("ok") == true
+                        val fallbackVerified =
+                            probeSucceeded &&
+                            controller.connectionState in setOf("connected", "degraded") &&
+                            controller.radioManager.activeSlots().isNotEmpty()
+                        runner.recordVpnAudit(
+                            outcome = "denied",
+                            tunEstablished = false,
+                            safeFallbackVerified = fallbackVerified,
+                            detail = if (fallbackVerified) {
+                                "User declined VpnService consent; a fresh HTTPS Dual-Radio probe succeeded and at least one radio remains active."
+                            } else {
+                                "User declined VpnService consent, but the post-denial HTTPS Dual-Radio probe did not establish a usable fallback."
+                            },
+                        )
+                        appendLog(
+                            if (fallbackVerified) {
+                                "VPN consent DENIED — post-denial HTTPS Dual-Radio fallback confirmed."
+                            } else {
+                                "VPN consent DENIED — HTTPS Dual-Radio fallback probe failed; PH-6 not passed."
+                            }
+                        )
                     }
-                )
+                }
             }
         }
     }
