@@ -114,6 +114,7 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
     fs::set_permissions(parent, fs::Permissions::from_mode(0o750)).map_err(|e| format!("cannot secure gateway runtime directory: {e}"))?;
     if path.exists() { fs::remove_file(path).map_err(|e| format!("cannot remove stale gateway socket: {e}"))?; }
 
+    let debug = std::env::var("STRATA_GATEWAY_DEBUG").map(|value| value == "1").unwrap_or(false);
     let tun = open_tun(tun_name).map_err(|e| format!("cannot open gateway TUN: {e}"))?;
     let cidr = format!("{gateway}/{pool_prefix}");
     run_ip(&["addr", "replace", &cidr, "dev", tun_name])?;
@@ -160,7 +161,7 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
                                 if previous_cid != cid { leases.remove(&previous_cid); }
                             }
                             leases.insert(cid, address);
-                            println!("[GATEWAY] registered lease address {address}");
+                            if debug { println!("[GATEWAY] registered lease address {address}"); }
                         }
                         UNREGISTER if payload.is_empty() => {
                             if leases.get(&cid) == Some(&address) {
@@ -176,7 +177,7 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
                             };
                             if source != address || payload.len() > usize::from(mtu) { break; }
                             if tun_write.write_all(payload).await.is_err() { break; }
-                            println!("[GATEWAY] injected {} bytes for lease {address}", payload.len());
+                            if debug { println!("[GATEWAY] injected {} bytes for lease {address}", payload.len()); }
                         }
                         _ => break,
                     }
@@ -192,7 +193,7 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
                     let Some(cid) = owners.get(&destination) else { continue; };
                     let frame = encode_frame(RETURN_PACKET, cid, destination, packet);
                     if write_frame(&mut writer, &frame).await.is_err() { break; }
-                    println!("[GATEWAY] returned {} bytes for lease {destination}", packet.len());
+                    if debug { println!("[GATEWAY] returned {} bytes for lease {destination}", packet.len()); }
                 }
             }
         }
