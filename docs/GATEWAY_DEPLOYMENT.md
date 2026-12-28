@@ -52,7 +52,8 @@ Install the host prerequisites (`iproute2`, `nftables`, and `conntrack`/`conntra
 - The sidecar accepts a CID registration followed by a packet. It checks that the packet source matches the registered leased address before TUN injection.
 - Return packets are mapped by destination address to the registered CID. Node independently checks that the CID is still active and that the destination matches its current lease before encrypting and sending over live bonded UDP peers.
 - IPC frames are length-delimited and bounded. Malformed frames, unknown lease ownership, fragments, and source-address mismatches are rejected.
-- Sidecar disconnects cause the Node process to fail closed for tunnel stream 8800; there is no echo fallback.
+- Sidecar disconnects cause the Node process to fail closed for tunnel stream 8800; there is no echo fallback. The authenticated `GET /api/strata/gateway/status` endpoint reports connection state and bounded-queue packet drops.
+- The sidecar clears stale conntrack entries when a new CID claims a released tunnel address, preventing old NAT flows from being delivered to a new lease owner.
 - The Linux client preserves a physical route to the HTTP control host before installing the TUN default route. Its bonded UDP sockets remain pinned to the configured physical interfaces.
 - The Android VPN protects its outer UDP sockets from being routed back into the VPN.
 
