@@ -40,6 +40,7 @@ export class GatewayIpcClient {
   private buffer = Buffer.alloc(0);
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
+  private readonly registeredLeases = new Set<string>();
   private readonly socketPath: string;
   private readonly onReturnPacket: GatewayReturnHandler;
 
@@ -58,6 +59,7 @@ export class GatewayIpcClient {
     this.socket = socket;
     socket.on('connect', () => {
       this.buffer = Buffer.alloc(0);
+      this.registeredLeases.clear();
     });
     socket.on('data', (chunk: Buffer) => this.consume(chunk));
     socket.on('error', () => {
@@ -66,6 +68,7 @@ export class GatewayIpcClient {
     socket.on('close', () => {
       if (this.socket === socket) this.socket = null;
       this.buffer = Buffer.alloc(0);
+      this.registeredLeases.clear();
       if (!this.closed && !this.reconnectTimer) {
         this.reconnectTimer = setTimeout(() => {
           this.reconnectTimer = null;
@@ -79,10 +82,17 @@ export class GatewayIpcClient {
   sendPacket(cid: string, sourceIpv4: string, packet: Uint8Array): boolean {
     const socket = this.socket;
     if (!socket || !socket.writable || !socket.connecting && socket.destroyed) return false;
-    const register = encodeFrame(REGISTER, cid, sourceIpv4);
+    const leaseKey = `${cid.toLowerCase()}:${sourceIpv4}`;
+    const register = this.registeredLeases.has(leaseKey) ? null : encodeFrame(REGISTER, cid, sourceIpv4);
     const payload = encodeFrame(PACKET, cid, sourceIpv4, packet);
-    if (!register || !payload) return false;
-    return socket.write(Buffer.concat([register, payload]));
+    if (!payload || (!register && !this.registeredLeases.has(leaseKey))) return false;
+    try {
+      socket.write(register ? Buffer.concat([register, payload]) : payload);
+      if (register) this.registeredLeases.add(leaseKey);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   close(): void {
