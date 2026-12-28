@@ -178,3 +178,53 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
         println!("[GATEWAY] Node IPC disconnected; waiting for reconnect");
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::{encode_frame, parse_body, validate_packet, PACKET, VERSION};
+    use std::net::Ipv4Addr;
+
+    fn packet(source: [u8; 4], destination: [u8; 4], fragment: u16) -> Vec<u8> {
+        let mut value = vec![0u8; 20];
+        value[0] = 0x45;
+        value[2..4].copy_from_slice(&20u16.to_be_bytes());
+        value[6..8].copy_from_slice(&fragment.to_be_bytes());
+        value[8] = 64;
+        value[9] = 17;
+        value[12..16].copy_from_slice(&source);
+        value[16..20].copy_from_slice(&destination);
+        value
+    }
+
+    #[test]
+    fn gateway_ipc_frame_round_trips_cid_address_and_packet() {
+        let cid = *b"0123456789abcdef";
+        let ip = packet([10, 88, 0, 10], [1, 1, 1, 1], 0);
+        let frame = encode_frame(PACKET, &cid, Ipv4Addr::new(10, 88, 0, 10), &ip);
+        let length = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+        assert_eq!(length, frame.len() - 4);
+        let (kind, decoded_cid, address, payload) = parse_body(&frame[4..]).unwrap();
+        assert_eq!(kind, PACKET);
+        assert_eq!(decoded_cid, cid);
+        assert_eq!(address, Ipv4Addr::new(10, 88, 0, 10));
+        assert_eq!(payload, ip.as_slice());
+    }
+
+    #[test]
+    fn gateway_rejects_fragmented_and_malformed_ipv4_packets() {
+        assert!(validate_packet(&packet([10, 88, 0, 10], [1, 1, 1, 1], 0x2000)).is_err());
+        let mut malformed = packet([10, 88, 0, 10], [1, 1, 1, 1], 0);
+        malformed[3] = 19;
+        assert!(validate_packet(&malformed).is_err());
+    }
+
+    #[test]
+    fn gateway_rejects_wrong_protocol_version() {
+        let cid = *b"0123456789abcdef";
+        let frame = encode_frame(PACKET, &cid, Ipv4Addr::new(10, 88, 0, 10), &[]);
+        let mut body = frame[4..].to_vec();
+        body[0] = VERSION + 1;
+        assert!(parse_body(&body).is_err());
+    }
+}
