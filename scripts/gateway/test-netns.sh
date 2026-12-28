@@ -42,6 +42,9 @@ cleanup() {
     ip -n "$GW_NS" -s link show "$TUN" >&2
     ip -n "$GW_NS" -s link show "$UPLINK" >&2
     ip -n "$GW_NS" route show >&2
+    ip -n "$GW_NS" route get 198.51.100.2 >&2
+    ip -n "$UP_NS" -s link show "$PEER" >&2
+    ip netns exec "$UP_NS" ss -lunp >&2
     ip netns exec "$GW_NS" nft list table inet strata_gateway >&2
     ip netns exec "$GW_NS" conntrack -L -f ipv4 2>/dev/null | grep -E '10\.88\.0\.(10|11)|198\.51\.100\.2' >&2 || true
   fi
