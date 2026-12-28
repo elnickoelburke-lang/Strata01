@@ -101,7 +101,7 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
     let path = Path::new(socket_path);
     let parent = path.parent().ok_or("gateway socket path must have a parent directory")?;
     fs::create_dir_all(parent).map_err(|e| format!("cannot create gateway runtime directory: {e}"))?;
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|e| format!("cannot secure gateway runtime directory: {e}"))?;
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o750)).map_err(|e| format!("cannot secure gateway runtime directory: {e}"))?;
     if path.exists() { fs::remove_file(path).map_err(|e| format!("cannot remove stale gateway socket: {e}"))?; }
 
     let tun = open_tun(tun_name).map_err(|e| format!("cannot open gateway TUN: {e}"))?;
@@ -109,55 +109,72 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
     run_ip(&["addr", "replace", &cidr, "dev", tun_name])?;
     run_ip(&["link", "set", "dev", tun_name, "mtu", &mtu.to_string(), "up"])?;
     let listener = UnixListener::bind(path).map_err(|e| format!("cannot bind gateway IPC socket: {e}"))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| format!("cannot secure gateway IPC socket: {e}"))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o660)).map_err(|e| format!("cannot secure gateway IPC socket: {e}"))?;
     println!("[GATEWAY] TUN {tun_name} at {cidr}, MTU {mtu}; awaiting authenticated Node IPC");
 
     let tun = tokio::fs::File::from_std(tun);
     let (mut tun_read, mut tun_write) = tokio::io::split(tun);
-    let (stream, _) = listener.accept().await.map_err(|e| format!("gateway IPC accept failed: {e}"))?;
-    let (mut reader, mut writer) = stream.into_split();
-    let mut leases: HashMap<[u8; 16], Ipv4Addr> = HashMap::new();
-    let mut owners: HashMap<Ipv4Addr, [u8; 16]> = HashMap::new();
+    let tun = tokio::fs::File::from_std(tun);
+    let (mut tun_read, mut tun_write) = tokio::io::split(tun);
     let mut tun_buf = vec![0u8; usize::from(mtu).max(1500)];
     loop {
-        let mut length = [0u8; 4];
-        tokio::select! {
-            read_result = reader.read_exact(&mut length) => {
-                if read_result.is_err() { return Err("Node gateway IPC disconnected".into()); }
-                let frame_len = u32::from_be_bytes(length) as usize;
-                if !(HEADER_LEN..=MAX_FRAME_LEN).contains(&frame_len) { return Err("gateway IPC frame length out of bounds".into()); }
-                let mut body = vec![0u8; frame_len];
-                reader.read_exact(&mut body).await.map_err(|e| format!("gateway IPC frame truncated: {e}"))?;
-                let (kind, cid, address, payload) = parse_body(&body)?;
-                match kind {
-                    REGISTER if payload.is_empty() => {
-                        if let Some(owner) = owners.get(&address) {
-                            if owner != &cid { return Err("tunnel lease address already belongs to another CID".into()); }
+        let (stream, _) = listener.accept().await.map_err(|e| format!("gateway IPC accept failed: {e}"))?;
+        println!("[GATEWAY] Node IPC connected");
+        let (mut reader, mut writer) = stream.into_split();
+        let mut leases: HashMap<[u8; 16], Ipv4Addr> = HashMap::new();
+        let mut owners: HashMap<Ipv4Addr, [u8; 16]> = HashMap::new();
+        loop {
+            let mut length = [0u8; 4];
+            tokio::select! {
+                read_result = reader.read_exact(&mut length) => {
+                    if read_result.is_err() { break; }
+                    let frame_len = u32::from_be_bytes(length) as usize;
+                    if !(HEADER_LEN..=MAX_FRAME_LEN).contains(&frame_len) { break; }
+                    let mut body = vec![0u8; frame_len];
+                    if reader.read_exact(&mut body).await.is_err() { break; }
+                    let (kind, cid, address, payload) = match parse_body(&body) {
+                        Ok(parsed) => parsed,
+                        Err(_) => break,
+                    };
+                    match kind {
+                        REGISTER if payload.is_empty() => {
+                            if let Some(previous_cid) = owners.insert(address, cid) {
+                                if previous_cid != cid { leases.remove(&previous_cid); }
+                            }
+                            leases.insert(cid, address);
                         }
-                        if let Some(old) = leases.insert(cid, address) { owners.remove(&old); }
-                        owners.insert(address, cid);
+                        UNREGISTER if payload.is_empty() => {
+                            if leases.get(&cid) == Some(&address) {
+                                leases.remove(&cid);
+                                owners.remove(&address);
+                            }
+                        }
+                        PACKET => {
+                            if leases.get(&cid) != Some(&address) { break; }
+                            let (source, _) = match validate_packet(payload) {
+                                Ok(pair) => pair,
+                                Err(_) => break,
+                            };
+                            if source != address { break; }
+                            if tun_write.write_all(payload).await.is_err() { break; }
+                        }
+                        _ => break,
                     }
-                    UNREGISTER if payload.is_empty() => {
-                        if leases.get(&cid) == Some(&address) { leases.remove(&cid); owners.remove(&address); }
-                    }
-                    PACKET => {
-                        if leases.get(&cid) != Some(&address) { return Err("gateway packet has no matching registered lease".into()); }
-                        let (source, _) = validate_packet(payload)?;
-                        if source != address { return Err("gateway packet source does not match its session lease".into()); }
-                        tun_write.write_all(payload).await.map_err(|e| format!("gateway TUN injection failed: {e}"))?;
-                    }
-                    _ => return Err("unsupported gateway IPC message type".into()),
+                }
+                tun_result = tun_read.read(&mut tun_buf) => {
+                    let count = tun_result.map_err(|e| format!("gateway TUN read failed: {e}"))?;
+                    if count == 0 { continue; }
+                    let packet = &tun_buf[..count];
+                    let (_, destination) = match validate_packet(packet) {
+                        Ok(pair) => pair,
+                        Err(_) => continue,
+                    };
+                    let Some(cid) = owners.get(&destination) else { continue; };
+                    let frame = encode_frame(RETURN_PACKET, cid, destination, packet);
+                    if write_frame(&mut writer, &frame).await.is_err() { break; }
                 }
             }
-            tun_result = tun_read.read(&mut tun_buf) => {
-                let count = tun_result.map_err(|e| format!("gateway TUN read failed: {e}"))?;
-                if count == 0 { continue; }
-                let packet = &tun_buf[..count];
-                let (_, destination) = match validate_packet(packet) { Ok(pair) => pair, Err(_) => continue };
-                let Some(cid) = owners.get(&destination) else { continue; };
-                let frame = encode_frame(RETURN_PACKET, cid, destination, packet);
-                write_frame(&mut writer, &frame).await?;
-            }
         }
+        println!("[GATEWAY] Node IPC disconnected; waiting for reconnect");
     }
 }
