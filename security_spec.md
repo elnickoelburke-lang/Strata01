@@ -21,3 +21,11 @@
 10. **Immutable Field Tampering**: User updates `deviceKeys/{keyId}` attempting to alter `keyHashSha256` or `createdAt`.
 11. **Orphaned Usage Record**: User creates `usageRecords/{recordId}` referencing a non-existent `deviceKeyId: "ghost_key"`.
 12. **Billing History Tampering**: User attempts `update` or `delete` on `accounts/{uid}/usageRecords/{recordId}` to erase metered bytes.
+
+
+## 3. Concentrator Fleet-Administration API Gate
+1. **Separate Authority**: `/api/strata/fleet/status`, `/api/strata/fleet/keys/sync`, and `/api/strata/fleet/verify-key` require both a valid Strata session and the separate `X-Strata-Fleet-Admin-Token` header.
+2. **Fail-Closed Configuration**: If `STRATA_FLEET_ADMIN_TOKEN` is unset or shorter than 32 characters, fleet administration returns HTTP 503 and performs no registry operation.
+3. **Constant-Time Comparison**: A configured admin token is compared using `crypto.timingSafeEqual`; a missing or incorrect token returns HTTP 403.
+4. **No Session-to-Admin Escalation**: A valid ordinary session token alone must never register, reactivate, revoke, enumerate, or verify fleet device keys.
+5. **Audit Without Secret Leakage**: Rejected admin operations record only the operation and rejection reason; neither presented nor configured tokens are written to logs or audit metadata.
