@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::interval;
 
-use crate::bonding::{open_pinned_udp_socket, LinkRuntime};
+use crate::bonding::{open_pinned_udp_socket, LinkRuntime, TunnelNetworkConfig};
 use crate::crypto::{decrypt_payload_aes256_gcm, encrypt_payload_aes256_gcm};
 use crate::p384::{perform_p384_handshake_or_rotate, EpochKeyRing};
 use crate::wire::{decode_strata_frame, encode_strata_frame, FrameType, StrataFrameHeader, STRATA_VERSION};
@@ -77,7 +77,13 @@ pub async fn run_two_way_bonded_tunnel(
     cid_bytes: [u8; 8],
     token: &str,
     tun_name: &str,
+    network: &TunnelNetworkConfig,
 ) -> Result<(), String> {
+    network.validate()?;
+    if tun_name.is_empty() || tun_name.len() >= 16 ||
+        !tun_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-') {
+        return Err("Invalid Linux TUN interface name".into());
+    }
     let ring = Arc::new(Mutex::new(EpochKeyRing::generate(device_id)?));
     {
         let mut r = ring.lock().await;
@@ -165,8 +171,25 @@ pub async fn run_two_way_bonded_tunnel(
     #[cfg(target_os = "linux")]
     let tun_file_opt = match linux_tun::open_tun_device(tun_name) {
         Ok(f) => {
+            use std::process::Command;
+            let address = Command::new("ip")
+                .args(["addr", "replace", &format!("{}/32", network.tunnel_ipv4),
+                       "peer", &format!("{}/32", network.gateway_ipv4), "dev", tun_name])
+                .status()
+                .map_err(|e| format!("[TUN] Failed to configure leased address: {e}"))?;
+            if !address.success() {
+                return Err("[TUN] ip addr rejected the session lease configuration".into());
+            }
+            let link = Command::new("ip")
+                .args(["link", "set", "dev", tun_name, "mtu", &network.mtu.to_string(), "up"])
+                .status()
+                .map_err(|e| format!("[TUN] Failed to activate interface: {e}"))?;
+            if !link.success() {
+                return Err("[TUN] ip link rejected the leased MTU/interface configuration".into());
+            }
             println!(
-                "[TUN] Opened Linux L3 TUN `{tun_name}` (configure: `sudo ip addr add 10.88.0.2/24 dev {tun_name} && sudo ip link set {tun_name} mtu 1380 up`)"
+                "[TUN] Opened {tun_name} with leased address {}/32, peer {}/32, MTU {}. Default route remains unchanged until gateway forwarding is enabled.",
+                network.tunnel_ipv4, network.gateway_ipv4, network.mtu
             );
             Some(Arc::new(f))
         }
@@ -178,7 +201,11 @@ pub async fn run_two_way_bonded_tunnel(
     };
 
     #[cfg(not(target_os = "linux"))]
-    let _ = tun_name;
+    {
+        let _ = tun_name;
+        let _ = network;
+        return Err("The bonded TUN client currently requires Linux".into());
+    }
 
     for (slot_idx, sock) in sockets.iter().enumerate() {
         let rx_sock = sock.clone();
