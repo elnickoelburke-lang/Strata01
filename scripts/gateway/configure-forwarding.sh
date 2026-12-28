@@ -7,6 +7,7 @@ POOL_CIDR="${STRATA_TUNNEL_POOL_CIDR:-10.88.0.0/24}"
 GATEWAY_IPV4="${STRATA_GATEWAY_IPV4:-10.88.0.1}"
 MTU="${STRATA_GATEWAY_MTU:-1380}"
 TABLE="strata_gateway"
+STATE_FILE="${STRATA_GATEWAY_STATE_FILE:-/run/strata/gateway-sysctl.state}"
 
 if [[ -z "$UPLINK_IFACE" ]]; then
   echo "STRATA_GATEWAY_UPLINK must name the administrator-selected upstream interface" >&2
@@ -57,9 +58,19 @@ fi
 ip addr replace "$GATEWAY_IPV4/24" dev "$TUN_IFACE"
 ip link set dev "$TUN_IFACE" mtu "$MTU" up
 
+mkdir -p "$(dirname "$STATE_FILE")"
+if [[ ! -f "$STATE_FILE" ]]; then
+  {
+    printf 'IP_FORWARD=%s\n' "$(sysctl -n net.ipv4.ip_forward)"
+    printf 'ALL_FORWARDING=%s\n' "$(sysctl -n net.ipv4.conf.all.forwarding)"
+    printf 'DEFAULT_FORWARDING=%s\n' "$(sysctl -n net.ipv4.conf.default.forwarding)"
+    printf 'UPLINK_FORWARDING=%s\n' "$(sysctl -n "net.ipv4.conf.$UPLINK_IFACE.forwarding")"
+    printf 'UPLINK_IFACE=%s\n' "$UPLINK_IFACE"
+  } >"$STATE_FILE"
+  chmod 0600 "$STATE_FILE"
+fi
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
 sysctl -w net.ipv4.conf.all.forwarding=1 >/dev/null
-sysctl -w net.ipv4.conf.default.forwarding=1 >/dev/null
 sysctl -w "net.ipv4.conf.$TUN_IFACE.forwarding=1" >/dev/null
 sysctl -w "net.ipv4.conf.$UPLINK_IFACE.forwarding=1" >/dev/null
 nft delete table inet "$TABLE" 2>/dev/null || true
