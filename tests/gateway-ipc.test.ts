@@ -62,6 +62,11 @@ test('gateway IPC registers a lease, forwards a packet, and validates return rou
   });
   client.connect();
   await once(server, 'connection');
+  const connectDeadline = Date.now() + 2000;
+  while (!client.isConnected && Date.now() < connectDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(client.isConnected, true);
 
   const outbound = Buffer.alloc(20);
   outbound[0] = 0x45;
