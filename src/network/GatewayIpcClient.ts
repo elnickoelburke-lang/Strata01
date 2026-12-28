@@ -48,6 +48,10 @@ export class GatewayIpcClient {
     this.onReturnPacket = onReturnPacket;
   }
 
+  get isConnected(): boolean {
+    return this.socket !== null && !this.socket.connecting && !this.socket.destroyed;
+  }
+
   connect(): void {
     if (this.closed || this.socket) return;
     const socket = net.createConnection(this.socketPath);
