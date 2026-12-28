@@ -23,6 +23,13 @@ command -v ip >/dev/null
 command -v nft >/dev/null
 command -v conntrack >/dev/null
 command -v python3 >/dev/null
+if [[ ! -c /dev/net/tun ]]; then
+  modprobe tun >/dev/null 2>&1 || true
+fi
+if [[ ! -c /dev/net/tun ]]; then
+  mknod /dev/net/tun c 10 200
+  chmod 0666 /dev/net/tun
+fi
 
 cleanup() {
   set +e
