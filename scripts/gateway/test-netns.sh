@@ -7,13 +7,14 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 BINARY="${1:-native/rust-linux/target/release/strata-native}"
 ROOT="$(pwd)"
-NS="strata-gw-upstream"
+GW_NS="strata-gw-gateway"
+UP_NS="strata-gw-upstream"
 TUN="strata-gw0"
 UPLINK="strata-veth0"
 PEER="strata-veth1"
 SOCKET_DIR="/run/strata-gateway-netns"
 SOCKET="$SOCKET_DIR/gateway.sock"
-OLD_FORWARD="$(sysctl -n net.ipv4.ip_forward)"
+OLD_FORWARD="0"
 
 if [[ ! -x "$BINARY" ]]; then
   echo "Linux binary not found or not executable: $BINARY" >&2
@@ -38,11 +39,11 @@ cleanup() {
     echo "Gateway network-namespace diagnostics (exit $exit_status):" >&2
     [[ -f /tmp/strata-gateway-sidecar.log ]] && cat /tmp/strata-gateway-sidecar.log >&2
     [[ -f /tmp/strata-gateway-upstream.log ]] && cat /tmp/strata-gateway-upstream.log >&2
-    ip -s link show "$TUN" >&2
-    ip -s link show "$UPLINK" >&2
-    ip -n "$NS" route show >&2
-    nft list table inet strata_gateway >&2
-    conntrack -L -f ipv4 2>/dev/null | grep -E '10\.88\.0\.(10|11)|198\.51\.100\.2' >&2 || true
+    ip -n "$GW_NS" -s link show "$TUN" >&2
+    ip -n "$GW_NS" -s link show "$UPLINK" >&2
+    ip -n "$GW_NS" route show >&2
+    ip netns exec "$GW_NS" nft list table inet strata_gateway >&2
+    ip netns exec "$GW_NS" conntrack -L -f ipv4 2>/dev/null | grep -E '10\.88\.0\.(10|11)|198\.51\.100\.2' >&2 || true
   fi
   if [[ -n "${GATEWAY_PID:-}" ]]; then
     kill "$GATEWAY_PID" >/dev/null 2>&1
@@ -52,35 +53,40 @@ cleanup() {
     kill "$UPSTREAM_PID" >/dev/null 2>&1
     wait "$UPSTREAM_PID" >/dev/null 2>&1
   fi
-  STRATA_GATEWAY_TUN="$TUN" bash "$ROOT/scripts/gateway/cleanup-forwarding.sh" >/dev/null 2>&1
-  ip link delete "$UPLINK" >/dev/null 2>&1
-  ip netns delete "$NS" >/dev/null 2>&1
+  if ip netns list | grep -q "^$GW_NS"; then
+    ip netns exec "$GW_NS" env STRATA_GATEWAY_TUN="$TUN" bash "$ROOT/scripts/gateway/cleanup-forwarding.sh" >/dev/null 2>&1
+    ip netns exec "$GW_NS" sysctl -w "net.ipv4.ip_forward=$OLD_FORWARD" >/dev/null 2>&1
+  fi
+  ip netns delete "$GW_NS" >/dev/null 2>&1
+  ip netns delete "$UP_NS" >/dev/null 2>&1
   rm -rf "$SOCKET_DIR"
-  sysctl -w "net.ipv4.ip_forward=$OLD_FORWARD" >/dev/null 2>&1
 }
 trap cleanup EXIT
 
 if ! getent group strata >/dev/null; then
   groupadd --system strata
 fi
-ip link delete "$UPLINK" >/dev/null 2>&1 || true
-ip link delete "$TUN" >/dev/null 2>&1 || true
-ip netns delete "$NS" >/dev/null 2>&1 || true
+ip netns delete "$GW_NS" >/dev/null 2>&1 || true
+ip netns delete "$UP_NS" >/dev/null 2>&1 || true
 rm -rf "$SOCKET_DIR"
 mkdir -p "$SOCKET_DIR"
 chmod 0750 "$SOCKET_DIR"
 
-ip netns add "$NS"
+ip netns add "$GW_NS"
+ip netns add "$UP_NS"
+OLD_FORWARD="$(ip netns exec "$GW_NS" sysctl -n net.ipv4.ip_forward)"
 ip link add "$UPLINK" type veth peer name "$PEER"
-ip link set "$PEER" netns "$NS"
-ip addr add 198.51.100.1/24 dev "$UPLINK"
-ip link set "$UPLINK" up
-ip -n "$NS" link set lo up
-ip -n "$NS" addr add 198.51.100.2/24 dev "$PEER"
-ip -n "$NS" link set "$PEER" up
-ip -n "$NS" route add default via 198.51.100.1
+ip link set "$UPLINK" netns "$GW_NS"
+ip link set "$PEER" netns "$UP_NS"
+ip -n "$GW_NS" link set lo up
+ip -n "$UP_NS" link set lo up
+ip -n "$GW_NS" addr add 198.51.100.1/24 dev "$UPLINK"
+ip -n "$GW_NS" link set "$UPLINK" up
+ip -n "$UP_NS" addr add 198.51.100.2/24 dev "$PEER"
+ip -n "$UP_NS" link set "$PEER" up
+ip -n "$UP_NS" route add default via 198.51.100.1
 
-ip netns exec "$NS" python3 -u -c 'import socket
+ip netns exec "$UP_NS" python3 -u -c 'import socket
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
 s.bind(("198.51.100.2",9999))
 while True:
@@ -91,14 +97,16 @@ while True:
 UPSTREAM_PID=$!
 sleep 0.3
 
-STRATA_GATEWAY_TUN="$TUN" \
-STRATA_GATEWAY_UPLINK="$UPLINK" \
-STRATA_TUNNEL_POOL_CIDR="10.88.0.0/24" \
-STRATA_GATEWAY_IPV4="10.88.0.1" \
-STRATA_GATEWAY_MTU="1380" \
+ip netns exec "$GW_NS" env \
+  STRATA_GATEWAY_TUN="$TUN" \
+  STRATA_GATEWAY_UPLINK="$UPLINK" \
+  STRATA_TUNNEL_POOL_CIDR="10.88.0.0/24" \
+  STRATA_GATEWAY_IPV4="10.88.0.1" \
+  STRATA_GATEWAY_MTU="1380" \
   bash "$ROOT/scripts/gateway/configure-forwarding.sh"
 
-STRATA_GATEWAY_DEBUG=1 "$BINARY" gateway --socket-path "$SOCKET" --tun-name "$TUN" --gateway-ipv4 10.88.0.1 --pool-prefix 24 --mtu 1380 \
+ip netns exec "$GW_NS" env STRATA_GATEWAY_DEBUG=1 \
+  "$BINARY" gateway --socket-path "$SOCKET" --tun-name "$TUN" --gateway-ipv4 10.88.0.1 --pool-prefix 24 --mtu 1380 \
   >/tmp/strata-gateway-sidecar.log 2>&1 &
 GATEWAY_PID=$!
 
@@ -116,4 +124,4 @@ if [[ ! -S "$SOCKET" ]]; then
   exit 1
 fi
 
-STRATA_GATEWAY_SOCKET="$SOCKET" node tests/gateway-netns-client.ts
+ip netns exec "$GW_NS" env STRATA_GATEWAY_SOCKET="$SOCKET" node tests/gateway-netns-client.ts
