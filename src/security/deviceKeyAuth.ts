@@ -47,8 +47,14 @@ export class StrataDeviceKeyRegistry {
       existing?.status === 'revoked' ? 'revoked' : entry.status;
 
     if (!existing && this.entriesByHash.size >= this.maxEntries) {
-      const oldest = this.entriesByHash.keys().next().value;
-      if (oldest) this.entriesByHash.delete(oldest);
+      // Never evict a revocation tombstone: doing so could make a later stale sync
+      // appear to reactivate a key that was already revoked.
+      const oldestActive = [...this.entriesByHash.entries()]
+        .find(([, record]) => record.status === 'active')?.[0];
+      if (!oldestActive) {
+        throw new Error('Device-key registry capacity exhausted; refusing to evict revocation records');
+      }
+      this.entriesByHash.delete(oldestActive);
     }
 
     const record: RegisteredDeviceKeyEntry = {
