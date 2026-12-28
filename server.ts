@@ -36,7 +36,7 @@ import {
 import { StrataAuditLedger } from './src/security/auditLog.ts';
 import { StrataWebAuthnMfa } from './src/security/webauthnMfa.ts';
 import { decodeReedSolomon, encodeReedSolomon } from './src/protocol/reedSolomon.ts';
-import { StrataDeviceKeyRegistry } from './src/security/deviceKeyAuth.ts';
+import { StrataDeviceKeyRegistry, verifyFleetAdminToken } from './src/security/deviceKeyAuth.ts';
 import { isValidTunnelIpv4Packet, TunnelIpv4LeaseAllocator, type TunnelIpv4Lease } from './src/network/TunnelIpv4LeaseAllocator.ts';
 import { GatewayIpcClient } from './src/network/GatewayIpcClient.ts';
 import {
@@ -1149,6 +1149,32 @@ function authenticateRequest(req: express.Request): BondingSession | null {
   return session;
 }
 
+/** Fleet administration is a separate authority from ordinary session authentication. */
+function authenticateFleetAdmin(
+  req: express.Request,
+  res: express.Response,
+  session: BondingSession,
+  operation: string
+): boolean {
+  const configured = (process.env.STRATA_FLEET_ADMIN_TOKEN || '').trim();
+  const header = req.headers['x-strata-fleet-admin-token'];
+  const presented = typeof header === 'string' ? header : '';
+  if (verifyFleetAdminToken(presented, configured)) return true;
+
+  const reason = configured.length >= 32 ? 'missing_or_invalid_admin_token' : 'admin_token_not_configured';
+  auditLedger.append('FLEET_ADMIN_AUTH_REJECTED', req.ip || 'unknown', session.cid, {
+    operation,
+    reason,
+  });
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(configured.length >= 32 ? 403 : 503).json({
+    error: configured.length >= 32
+      ? 'Fleet administrator authorization required.'
+      : 'Fleet administration is disabled until STRATA_FLEET_ADMIN_TOKEN is configured with at least 32 characters.',
+  });
+  return false;
+}
+
 function recordIpObservation(session: BondingSession, ip: string, pathSlot: number) {
   const now = Date.now();
   const existing = session.observedIps.get(ip);
@@ -1619,7 +1645,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         res.setHeader('Vary', 'Origin');
         res.setHeader(
           'Access-Control-Allow-Headers',
-          'Content-Type, Authorization, x-strata-cid, x-strata-device-key'
+          'Content-Type, Authorization, x-strata-cid, x-strata-device-key, x-strata-fleet-admin-token'
         );
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
         if (req.method === 'OPTIONS') {
@@ -4468,6 +4494,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       res.status(401).json({ error: 'Unauthorized session' });
       return;
     }
+    if (!authenticateFleetAdmin(req, res, session, 'fleet-status')) return;
     res.setHeader('Cache-Control', 'no-store');
     res.json(deviceKeyRegistry.getSummary());
   });
@@ -4479,6 +4506,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       res.status(401).json({ error: 'Unauthorized session' });
       return;
     }
+    if (!authenticateFleetAdmin(req, res, session, 'fleet-key-sync')) return;
     const rawKeys = req.body?.keys;
     if (!Array.isArray(rawKeys) || rawKeys.length > 50) {
       res.status(400).json({ error: 'Expected keys array (max 50 entries)' });
@@ -4530,6 +4558,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       res.status(401).json({ error: 'Unauthorized session' });
       return;
     }
+    if (!authenticateFleetAdmin(req, res, session, 'fleet-key-verify')) return;
     const deviceKey = typeof req.body?.deviceKey === 'string' ? req.body.deviceKey : '';
     const clientIp = getClientIp(req);
     const result = deviceKeyRegistry.verifyPresentedSecret(deviceKey);
