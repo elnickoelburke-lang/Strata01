@@ -72,7 +72,7 @@ To complete **PH-5 (Live Wi-Fi Drop Failover)** and **PH-6 (VpnService Consent/T
    - Wait 5–8 seconds while the log confirms `SURVIVED on Cellular Slot 1` with canonical `8`-bit quantization.
    - Toggle **Wi-Fi back ON** and wait for `Physical Wi-Fi RESTORED! Dual-radio active`.
 4. Tap **3. Verify VpnService Consent / Fallback**:
-   - Accept the Android OS VPN prompt to verify real `the IPv4 address and /32 prefix returned by authenticated session bootstrap (for example, 10.88.0.10/32)` TUN creation **OR** tap Deny to verify clean fallback to Dual-Radio HTTPS without crashing.
+   - If you accept the Android OS VPN prompt, the harness starts `StrataVpnService` and waits for `vpnState=active`. That state is emitted only after `VpnService.Builder.establish()` returns a TUN descriptor configured with the IPv4 lease and `/32` prefix from authenticated session bootstrap (the default pool normally begins at `10.88.0.10/32`). If the service does not reach active state within 30 seconds, PH-6 fails. If you deny consent, the HTTPS Dual-Radio fallback passes only when Step 1 has already established a connected/degraded session with at least one active radio.
 5. Tap **4. Export Two-Device Pairing File** (if running Device 2 manually).
 6. Pull the updated report and generate the combined JSON + Markdown summary:
    ```bash
