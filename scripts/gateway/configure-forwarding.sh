@@ -33,6 +33,11 @@ if [[ ! "$GATEWAY_IPV4" =~ ^10\.[0-9]{1,3}\.[0-9]{1,3}\.1$ ]]; then
   echo "Gateway IPv4 must be the .1 address in the configured 10.x.x.0/24 pool" >&2
   exit 2
 fi
+EXPECTED_POOL="${GATEWAY_IPV4%.*}.0/24"
+if [[ "$POOL_CIDR" != "$EXPECTED_POOL" ]]; then
+  echo "Gateway address and tunnel pool do not describe the same /24 network" >&2
+  exit 2
+fi
 if [[ ! "$MTU" =~ ^[0-9]{3,4}$ ]] || (( MTU < 576 || MTU > 9000 )); then
   echo "Invalid gateway MTU" >&2
   exit 2
