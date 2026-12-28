@@ -4816,6 +4816,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
           udpAuthFailures += 1;
           return;
         }
+        session.lastActivityAt = Date.now();
         // Mirrored copies can arrive on different path slots; inject each logical packet once.
         const tunnelPacketKey = `${verified.epoch}:${decodedPre.frame.globalSeq}`;
         if (session.seenTunnelPacketKeys.has(tunnelPacketKey)) return;
