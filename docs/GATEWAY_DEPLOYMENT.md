@@ -45,14 +45,7 @@ The gateway is a separate privileged process. The Node.js concentrator remains u
 
    The sidecar creates `/run/strata/gateway.sock` with group access for `strata`. The Node service must be restarted after group membership changes.
 
-4. Configure the administrator-selected upstream interface. Do not guess the interface name:
-
-   ```sh
-   sudo env STRATA_GATEWAY_UPLINK=<physical-uplink-interface> \
-     bash /path/to/Strata01/scripts/gateway/configure-forwarding.sh
-   ```
-
-5. Start/restart the Node concentrator with `STRATA_GATEWAY_SOCKET=/run/strata/gateway.sock`. Session bootstrap and join responses report `network.gatewayReady=true` only while the sidecar IPC socket is connected. Android and Linux clients refuse to establish the tunnel if it is false.
+4. Start/restart the Node concentrator with `STRATA_GATEWAY_SOCKET=/run/strata/gateway.sock`. Session bootstrap and join responses report `network.gatewayReady=true` only while the sidecar IPC socket is connected. Android and Linux clients refuse to establish the tunnel if it is false.
 
 ## Data-path boundaries
 
