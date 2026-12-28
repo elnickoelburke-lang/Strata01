@@ -36,6 +36,7 @@ export default function App() {
   }
 
   const [tab, setTab] = useState<AppTab>('home');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [snapshot, setSnapshot] = useState<ClientSnapshot>(() => clientRef.current!.getSnapshot());
   const [dropFaultTest, setDropFaultTest] = useState<boolean>(true);
   const [activeTransfer, setActiveTransfer] = useState<TransferProgress | null>(null);
@@ -122,62 +123,24 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#07090E] text-slate-100 flex flex-col">
-      {/* Top Bar — Strict 3-Zone Contract */}
-      <header className="sticky top-0 z-30 bg-[#07090E]/95 backdrop-blur-sm border-b border-slate-800/90">
-        <div className="max-w-[1440px] mx-auto h-14 px-6 flex items-center justify-between gap-8">
-          <button
-            type="button"
-            onClick={() => setTab('tunnel')}
-            className="text-lg font-display font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Strata
-          </button>
-
-          <nav className="hidden md:flex items-center gap-7 text-sm font-medium">
-            {TABS.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setTab(t.id)}
-                className={`py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer border-b-2 ${
-                  tab === t.id
-                    ? 'text-slate-50 border-cyan-400'
-                    : 'text-slate-400 border-transparent hover:text-slate-200'
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
-          </nav>
-
-          <div className="flex items-center shrink-0">
-            <button
-              type="button"
-              onClick={handleQuickTransferCta}
-              disabled={snapshot.status !== 'connected' || activeTransfer?.status === 'uploading'}
-              className="px-4 py-2 text-xs font-semibold bg-cyan-500 text-slate-950 rounded hover:bg-cyan-400 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Send 1 MB Bonded
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
+      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
+        <div className="mx-auto flex h-16 max-w-5xl items-center justify-between gap-3 px-4 sm:px-6">
+          <button type="button" onClick={() => { setTab('home'); setAdvancedOpen(false); }} className="text-xl font-bold tracking-tight text-slate-950">Strata</button>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={() => setAdvancedOpen((open) => !open)} aria-expanded={advancedOpen} aria-controls="strata-advanced-nav" className="rounded-full border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+              {advancedOpen ? 'Close Advanced' : 'Advanced'}
+            </button>
+            <button type="button" onClick={() => snapshot.status === 'connected' ? clientRef.current?.disconnect() : void clientRef.current?.connect()} disabled={snapshot.status === 'connecting'} className={`rounded-full px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition disabled:cursor-wait disabled:opacity-60 ${snapshot.status === 'connected' ? 'bg-slate-800 hover:bg-slate-700' : 'bg-blue-600 hover:bg-blue-700'}`}>
+              {snapshot.status === 'connected' ? 'Disconnect' : snapshot.status === 'connecting' ? 'Connecting…' : 'Connect'}
             </button>
           </div>
         </div>
-
-        {/* Compact mobile navigation row */}
-        <div className="md:hidden flex items-center gap-4 px-6 py-2 border-t border-slate-800/70 overflow-x-auto">
-          {TABS.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setTab(t.id)}
-              className={`text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
-                tab === t.id ? 'text-cyan-400' : 'text-slate-400'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
+        {advancedOpen && <nav id="strata-advanced-nav" aria-label="Advanced Strata workspaces" className="border-t border-slate-100 bg-white">
+          <div className="mx-auto flex max-w-5xl flex-wrap gap-2 px-4 py-3 sm:px-6">
+            {TABS.filter((item) => item.id !== 'home').map((item) => <button key={item.id} type="button" onClick={() => { setTab(item.id); setAdvancedOpen(false); }} className={`rounded-full px-3 py-2 text-sm font-medium ${tab === item.id ? 'bg-blue-50 text-blue-700' : 'text-slate-600 hover:bg-slate-50'}`}>{item.label}</button>)}
+          </div>
+        </nav>}
       </header>
 
       {snapshot.status === 'error' && (
@@ -197,36 +160,33 @@ export default function App() {
 
       <main className="flex-1">
         {tab === 'home' && (
-          <section className="max-w-5xl mx-auto w-full px-4 sm:px-6 py-8 space-y-6">
+          <section className="mx-auto w-full max-w-3xl space-y-6 px-4 py-8 sm:px-6 sm:py-12">
             <div className="space-y-2">
-              <p className="text-xs font-semibold tracking-[0.18em] uppercase text-cyan-700">Strata · Connectivity</p>
-              <h1 className="text-3xl sm:text-4xl font-display font-semibold tracking-tight text-slate-50">Your connection, made simple.</h1>
-              <p className="max-w-2xl text-sm text-slate-400">Strata manages available transport paths and helps keep data moving. Detailed engineering controls remain available in Advanced.</p>
+              <p className="text-sm font-semibold tracking-wide text-blue-700">STRATA · CONNECTIVITY</p>
+              <h1 className="text-3xl font-bold tracking-tight text-slate-950 sm:text-4xl">Your connection, made simple.</h1>
+              <p className="max-w-xl text-base leading-relaxed text-slate-600">Connect devices and keep information moving. Strata manages the available transport paths in the background.</p>
             </div>
-            <div className="rounded-2xl border border-slate-800 bg-[#0B1019] p-5 sm:p-7 space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">
+              <div className="flex flex-wrap items-start justify-between gap-4">
                 <div>
-                  <p className="text-xs text-slate-500">Connection status</p>
-                  <p className="mt-1 text-2xl font-semibold text-slate-50">{snapshot.status === 'connected' ? 'Connected' : snapshot.status === 'error' ? 'Connection needs attention' : 'Connecting…'}</p>
-                  <p className="mt-1 text-sm text-slate-400">{snapshot.status === 'connected' ? 'Strata is ready to transfer data.' : snapshot.status === 'error' ? 'Check the connection and retry.' : 'Checking available connection paths.'}</p>
+                  <p className="text-sm font-medium text-slate-500">Connection status</p>
+                  <h2 className="mt-1 text-2xl font-bold text-slate-950">{snapshot.status === 'connected' ? 'Connected' : snapshot.status === 'connecting' ? 'Connecting' : snapshot.status === 'disconnected' ? 'Disconnected' : 'Connection needs attention'}</h2>
+                  <p className="mt-1 text-sm text-slate-500">{snapshot.status === 'connected' ? 'Strata is connected to the service.' : snapshot.status === 'connecting' ? 'Checking the connection…' : snapshot.status === 'disconnected' ? 'Connect when you are ready.' : snapshot.errorMessage || 'Check your network and try again.'}</p>
                 </div>
-                <span className={`rounded-full px-3 py-1.5 text-xs font-semibold ${snapshot.status === 'connected' ? 'bg-emerald-400/10 text-emerald-300' : snapshot.status === 'error' ? 'bg-rose-400/10 text-rose-300' : 'bg-amber-400/10 text-amber-300'}`}>{snapshot.status === 'connected' ? '● Ready' : snapshot.status === 'error' ? '● Attention' : '● Checking'}</span>
+                <span className={`rounded-full px-3 py-1.5 text-xs font-semibold ${snapshot.status === 'connected' ? 'bg-emerald-50 text-emerald-700' : snapshot.status === 'connecting' ? 'bg-amber-50 text-amber-700' : 'bg-slate-100 text-slate-600'}`}>{snapshot.status === 'connected' ? '● Online' : snapshot.status === 'connecting' ? '● Connecting' : '● Offline'}</span>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="rounded-xl bg-slate-900/80 p-4"><p className="text-xs text-slate-500">Available paths</p><p className="mt-1 text-2xl font-semibold text-slate-100">{snapshot.brain.resourceHeadroom.availableTransportPaths}/3</p></div>
-                <div className="rounded-xl bg-slate-900/80 p-4"><p className="text-xs text-slate-500">Network</p><p className="mt-1 text-2xl font-semibold text-slate-100">{snapshot.deviceNet.online ? 'Online' : 'Offline'}</p></div>
-                <div className="rounded-xl bg-slate-900/80 p-4"><p className="text-xs text-slate-500">Data transferred</p><p className="mt-1 text-2xl font-semibold text-slate-100">{(snapshot.serverState?.totalBytes ?? 0) < 1048576 ? `${((snapshot.serverState?.totalBytes ?? 0) / 1024).toFixed(1)} KB` : `${((snapshot.serverState?.totalBytes ?? 0) / 1048576).toFixed(2)} MB`}</p></div>
+              <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="rounded-2xl bg-slate-50 p-4"><p className="text-xs font-medium text-slate-500">Network health</p><p className="mt-1 text-lg font-semibold text-slate-900">{snapshot.deviceNet.online ? 'Online' : 'Offline'}</p><p className="mt-1 text-xs text-slate-500">{snapshot.deviceNet.effectiveType}</p></div>
+                <div className="rounded-2xl bg-slate-50 p-4"><p className="text-xs font-medium text-slate-500">Available paths</p><p className="mt-1 text-lg font-semibold text-slate-900">{snapshot.brain.resourceHeadroom.availableTransportPaths} available</p><p className="mt-1 text-xs text-slate-500">Transport paths currently eligible</p></div>
+                <div className="rounded-2xl bg-slate-50 p-4"><p className="text-xs font-medium text-slate-500">Network latency</p><p className="mt-1 text-lg font-semibold text-slate-900">{snapshot.deviceNet.rttMs == null ? '—' : `${snapshot.deviceNet.rttMs} ms`}</p><p className="mt-1 text-xs text-slate-500">Browser network estimate</p></div>
               </div>
-              <div className="flex flex-wrap gap-3">
-                <button type="button" onClick={() => setTab('tunnel')} className="rounded-xl bg-cyan-400 px-5 py-3 text-sm font-semibold text-slate-950 hover:bg-cyan-300">Send data</button>
-                <button type="button" onClick={() => setTab('handoff')} className="rounded-xl border border-slate-700 px-5 py-3 text-sm font-semibold text-slate-100 hover:bg-slate-800">Connect another device</button>
-                {snapshot.status === 'error' && <button type="button" onClick={() => void clientRef.current?.connect()} className="rounded-xl border border-rose-500/50 px-5 py-3 text-sm font-semibold text-rose-200 hover:bg-rose-950/40">Retry connection</button>}
+              <div className="mt-6 flex flex-col gap-3 sm:flex-row">
+                <button type="button" onClick={() => setTab('tunnel')} disabled={snapshot.status !== 'connected'} className="rounded-xl bg-blue-600 px-5 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50">Send data</button>
+                <button type="button" onClick={() => setTab('handoff')} className="rounded-xl border border-slate-200 px-5 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-50">Connect another device</button>
               </div>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <button type="button" onClick={() => setTab('self-model')} className="rounded-xl border border-slate-800 bg-[#0B1019] p-5 text-left hover:border-cyan-500/50"><p className="font-semibold text-slate-100">Advanced diagnostics</p><p className="mt-1 text-sm text-slate-400">Run system checks and inspect connection health.</p></button>
-              <button type="button" onClick={() => setTab('native')} className="rounded-xl border border-slate-800 bg-[#0B1019] p-5 text-left hover:border-cyan-500/50"><p className="font-semibold text-slate-100">Native integration</p><p className="mt-1 text-sm text-slate-400">Developer and device-level integration options.</p></button>
-            </div>
+            {snapshot.status === 'error' && <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">{snapshot.errorMessage || 'Connection failed. Please try again.'}</p>}
+            <p className="text-center text-xs text-slate-500">Advanced controls, tunnel details, device handoff and fleet tools remain available under Advanced.</p>
           </section>
         )}
         {tab === 'tunnel' && (
