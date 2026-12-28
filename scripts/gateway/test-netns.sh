@@ -30,6 +30,10 @@ cleanup() {
     kill "$GATEWAY_PID" >/dev/null 2>&1
     wait "$GATEWAY_PID" >/dev/null 2>&1
   fi
+  if [[ -n "${UPSTREAM_PID:-}" ]]; then
+    kill "$UPSTREAM_PID" >/dev/null 2>&1
+    wait "$UPSTREAM_PID" >/dev/null 2>&1
+  fi
   STRATA_GATEWAY_TUN="$TUN" bash "$ROOT/scripts/gateway/cleanup-forwarding.sh" >/dev/null 2>&1
   ip link delete "$UPLINK" >/dev/null 2>&1
   ip netns delete "$NS" >/dev/null 2>&1
