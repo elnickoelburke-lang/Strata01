@@ -13,6 +13,7 @@ TUN="strata-gw0"
 UPLINK="strata-veth0"
 PEER="strata-veth1"
 SOCKET_DIR="/run/strata-gateway-netns"
+STATE_FILE="$SOCKET_DIR/gateway-sysctl.state"
 SOCKET="$SOCKET_DIR/gateway.sock"
 OLD_FORWARD="0"
 
@@ -58,9 +59,8 @@ cleanup() {
     wait "$UPSTREAM_PID" >/dev/null 2>&1
   fi
   if ip netns list | grep -q "^$GW_NS"; then
-    ip netns exec "$GW_NS" env STRATA_GATEWAY_TUN="$TUN" bash "$ROOT/scripts/gateway/cleanup-forwarding.sh" >/dev/null 2>&1
-    ip netns exec "$GW_NS" sysctl -w "net.ipv4.ip_forward=$OLD_FORWARD" >/dev/null 2>&1
-  fi
+    ip netns exec "$GW_NS" env STRATA_GATEWAY_TUN="$TUN" STRATA_GATEWAY_STATE_FILE="$STATE_FILE" bash "$ROOT/scripts/gateway/cleanup-forwarding.sh" >/dev/null 2>&1
+    fi
   ip netns delete "$GW_NS" >/dev/null 2>&1
   ip netns delete "$UP_NS" >/dev/null 2>&1
   rm -rf "$SOCKET_DIR"
@@ -107,6 +107,7 @@ ip netns exec "$GW_NS" env \
   STRATA_TUNNEL_POOL_CIDR="10.88.0.0/24" \
   STRATA_GATEWAY_IPV4="10.88.0.1" \
   STRATA_GATEWAY_MTU="1380" \
+  STRATA_GATEWAY_STATE_FILE="$STATE_FILE" \
   bash "$ROOT/scripts/gateway/configure-forwarding.sh"
 
 ip netns exec "$GW_NS" env STRATA_GATEWAY_DEBUG=1 \
