@@ -16,9 +16,27 @@ The gateway is a separate privileged process. The Node.js concentrator remains u
    ```sh
    sudo groupadd --system strata
    sudo usermod -aG strata <node-service-user>
+   sudo install -d -m 0750 /etc/strata
+   sudo tee /etc/strata/gateway.env >/dev/null <<'ENV'
+   STRATA_GATEWAY_UPLINK=eth0
+   STRATA_GATEWAY_TUN=strata-gw0
+   STRATA_TUNNEL_POOL_CIDR=10.88.0.0/24
+   STRATA_GATEWAY_IPV4=10.88.0.1
+   STRATA_GATEWAY_MTU=1380
+   ENV
    ```
 
-3. Install `deploy/systemd/strata-gateway.service` into `/etc/systemd/system/`, then enable it:
+   Replace `eth0` with the actual upstream interface. Keep the pool, gateway address, and MTU consistent with the Node server's `STRATA_TUNNEL_POOL_CIDR` and `STRATA_TUNNEL_MTU` settings.
+
+3. Install the forwarding scripts and systemd unit, then enable it:
+
+   ```sh
+   sudo install -D scripts/gateway/configure-forwarding.sh /usr/local/lib/strata/configure-forwarding.sh
+   sudo install -D scripts/gateway/cleanup-forwarding.sh /usr/local/lib/strata/cleanup-forwarding.sh
+   sudo install -D deploy/systemd/strata-gateway.service /etc/systemd/system/strata-gateway.service
+   ```
+
+   Then enable it:
 
    ```sh
    sudo systemctl daemon-reload
