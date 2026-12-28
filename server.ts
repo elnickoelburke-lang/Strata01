@@ -1153,7 +1153,6 @@ function authenticateRequest(req: express.Request): BondingSession | null {
 function authenticateFleetAdmin(
   req: express.Request,
   res: express.Response,
-  session: BondingSession,
   operation: string
 ): boolean {
   const configured = (process.env.STRATA_FLEET_ADMIN_TOKEN || '').trim();
@@ -1162,7 +1161,7 @@ function authenticateFleetAdmin(
   if (verifyFleetAdminToken(presented, configured)) return true;
 
   const reason = configured.length >= 32 ? 'missing_or_invalid_admin_token' : 'admin_token_not_configured';
-  auditLedger.append('FLEET_ADMIN_AUTH_REJECTED', req.ip || 'unknown', session.cid, {
+  auditLedger.append('FLEET_ADMIN_AUTH_REJECTED', req.ip || 'unknown', null, {
     operation,
     reason,
   });
@@ -4489,24 +4488,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
 
   // 29. Fleet Device-Key Registry Status
   app.get('/api/strata/fleet/status', (req, res) => {
-    const session = authenticateRequest(req);
-    if (!session) {
-      res.status(401).json({ error: 'Unauthorized session' });
-      return;
-    }
-    if (!authenticateFleetAdmin(req, res, session, 'fleet-status')) return;
+    if (!authenticateFleetAdmin(req, res, 'fleet-status')) return;
     res.setHeader('Cache-Control', 'no-store');
     res.json(deviceKeyRegistry.getSummary());
   });
 
   // 30. Sync Fleet Device-Key SHA-256 Digests to Concentrator (never sends raw secrets)
   app.post('/api/strata/fleet/keys/sync', jsonParser, (req, res) => {
-    const session = authenticateRequest(req);
-    if (!session) {
-      res.status(401).json({ error: 'Unauthorized session' });
-      return;
-    }
-    if (!authenticateFleetAdmin(req, res, session, 'fleet-key-sync')) return;
+    if (!authenticateFleetAdmin(req, res, 'fleet-key-sync')) return;
     const rawKeys = req.body?.keys;
     if (!Array.isArray(rawKeys) || rawKeys.length > 50) {
       res.status(400).json({ error: 'Expected keys array (max 50 entries)' });
@@ -4553,12 +4542,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
 
   // 31. Verify a Presented Device Key Against the Live Concentrator Guard (Constant-Time SHA-256)
   app.post('/api/strata/fleet/verify-key', jsonParser, (req, res) => {
-    const session = authenticateRequest(req);
-    if (!session) {
-      res.status(401).json({ error: 'Unauthorized session' });
-      return;
-    }
-    if (!authenticateFleetAdmin(req, res, session, 'fleet-key-verify')) return;
+    if (!authenticateFleetAdmin(req, res, 'fleet-key-verify')) return;
     const deviceKey = typeof req.body?.deviceKey === 'string' ? req.body.deviceKey : '';
     const clientIp = getClientIp(req);
     const result = deviceKeyRegistry.verifyPresentedSecret(deviceKey);
