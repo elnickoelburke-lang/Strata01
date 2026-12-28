@@ -72,7 +72,7 @@ To complete **PH-5 (Live Wi-Fi Drop Failover)** and **PH-6 (VpnService Consent/T
    - Wait 5–8 seconds while the log confirms `SURVIVED on Cellular Slot 1` with canonical `8`-bit quantization.
    - Toggle **Wi-Fi back ON** and wait for `Physical Wi-Fi RESTORED! Dual-radio active`.
 4. Tap **3. Verify VpnService Consent / Fallback**:
-   - Accept the Android OS VPN prompt to verify real `10.88.0.2/24` TUN creation **OR** tap Deny to verify clean fallback to Dual-Radio HTTPS without crashing.
+   - Before this step, enter the reachable public direct-UDP concentrator host and port in the verification harness (a physical handset must not use Android Emulator's `10.0.2.2` alias). If you accept the Android OS VPN prompt, the harness starts `StrataVpnService` and waits for `vpnState=active`. That state is emitted only after `VpnService.Builder.establish()` returns a TUN descriptor configured with the IPv4 lease and `/32` prefix from authenticated session bootstrap (the default pool normally begins at `10.88.0.10/32`). If the service does not reach active state within 30 seconds, PH-6 fails. If you deny consent, the harness runs a fresh HTTPS Dual-Radio probe; the fallback passes only if that probe succeeds and at least one radio remains active.
 5. Tap **4. Export Two-Device Pairing File** (if running Device 2 manually).
 6. Pull the updated report and generate the combined JSON + Markdown summary:
    ```bash
@@ -153,6 +153,6 @@ Until genuine, non-emulator Android hardware evidence is received and validated 
 | **PH-3** | **Mutual P-384 Handshake Over Pinned Physical Radio** — Completed ECDH/ECDSA P-384 epoch handshake with verified server fingerprint over real handset radio. | Mandatory |
 | **PH-4** | **Contract v1.1.0 Genuine Frame Burst (`SL`/`SD`/`SA`/`SE v1`)** — Dispatched on reserved `streamId = 2..9` over physical radios with server ACKs and canonical `{16, 12, 8}` quantization. | Mandatory |
 | **PH-5** | **Live Mid-Stream Physical Wi-Fi Drop → Cellular Survival & Recovery** — Physical Wi-Fi toggled OFF mid-stream; session survives on 5G/LTE without CID reset and restores dual-radio when Wi-Fi returns. | Mandatory |
-| **PH-6** | **Android `VpnService` OS Consent & Safe Fallback / TUN Verification** — Real Android OS VPN dialog verified (`10.88.0.2/24` TUN established OR consent denial safely falls back to HTTPS Dual-Radio). | Mandatory |
+| **PH-6** | **Android `VpnService` OS Consent & Safe Fallback / TUN Verification** — Grant passes only after `StrataVpnService` reports active following successful lease-backed TUN establishment; denial passes only when an established HTTPS Dual-Radio session remains available. | Mandatory |
 | **PH-7** | **Two-Device End-to-End (`Strata Device 1 → Strata Transport → SemantLink Device 2`)** — Independent Device 2 joins Device 1's live `CID`, receives `SL`/`SD`/`SA`/`SE v1` frames + telemetry, recovers pinned keyframe, and validates PLI (200 + 429). | Mandatory |
 | **PH-8** | **Android 15+ Direct-to-Phone Satellite NTN (Slot 2) Detection** — Verified on an Android 15 (API 35+) handset with carrier NTN satellite support (`NET_CAPABILITY_NOT_BANDWIDTH_CONSTRAINED` / `TRANSPORT_SATELLITE`). | Optional (Hardware-Dependent) |

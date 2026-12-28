@@ -11,6 +11,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.view.ViewGroup
+import android.text.InputType
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -20,6 +21,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -50,7 +52,10 @@ class PhysicalVerificationActivity : Activity(), StrataDualLinkController.EventL
     private lateinit var hardwareBanner: TextView
     private lateinit var radioView: TextView
     private lateinit var urlInput: EditText
+    private lateinit var udpHostInput: EditText
+    private lateinit var udpPortInput: EditText
     private lateinit var logView: TextView
+    private var vpnAuditPending = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -121,6 +126,32 @@ class PhysicalVerificationActivity : Activity(), StrataDualLinkController.EventL
             ).apply { topMargin = 14 }
         }
 
+        udpHostInput = EditText(this).apply {
+            hint = "Direct UDP Host (public VPS/Linux; required for TUN test)"
+            setText(if (isEmu) controller.udpHost else "")
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setHintTextColor(Color.parseColor("#64748B"))
+            setBackgroundColor(Color.parseColor("#0F172A"))
+            setPadding(24, 18, 24, 18)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = 10 }
+        }
+        udpPortInput = EditText(this).apply {
+            hint = "Direct UDP Port"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(controller.udpPort.toString())
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setHintTextColor(Color.parseColor("#64748B"))
+            setBackgroundColor(Color.parseColor("#0F172A"))
+            setPadding(24, 18, 24, 18)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = 10 }
+        }
+
         val btnRunBaseline = makeBtn("1. Run Dual-Radio + P-384 + Contract v1.1.0 Suite", primary = true) {
             runBaselineSuite(exportPairing = true)
         }
@@ -154,6 +185,8 @@ class PhysicalVerificationActivity : Activity(), StrataDualLinkController.EventL
         col.addView(hardwareBanner)
         col.addView(radioView)
         col.addView(urlInput)
+        col.addView(udpHostInput)
+        col.addView(udpPortInput)
         col.addView(btnRunBaseline)
         col.addView(btnCopyPairing)
         col.addView(btnFailover)
@@ -233,18 +266,83 @@ class PhysicalVerificationActivity : Activity(), StrataDualLinkController.EventL
     }
 
     private fun auditVpnConsent() {
+        if (controller.vpnState == "active") {
+            runner.recordVpnAudit(
+                outcome = "granted",
+                tunEstablished = true,
+                safeFallbackVerified = false,
+                detail = "StrataVpnService is already active; its TUN interface was established successfully.",
+            )
+            appendLog("VPN service is already active; confirmed the established TUN interface.")
+            return
+        }
         val prep = VpnService.prepare(this)
         if (prep != null) {
             @Suppress("DEPRECATION")
             startActivityForResult(prep, VPN_VERIFY_REQ_CODE)
         } else {
-            runner.recordVpnAudit(
-                outcome = "granted",
-                tunEstablished = true,
-                safeFallbackVerified = true,
-                detail = "VPN consent already granted on device",
-            )
-            appendLog("VPN consent already granted; recorded in verification JSON.")
+            startVpnAuditTunnel()
+        }
+    }
+
+    private fun startVpnAuditTunnel() {
+        val httpUrl = urlInput.text.toString().trim()
+        val udpHost = udpHostInput.text.toString().trim()
+        val udpPort = udpPortInput.text.toString().trim().toIntOrNull()
+        if (httpUrl.isBlank()) {
+            runner.recordVpnAudit("granted", false, false, "VPN consent is granted, but no concentrator URL is configured.")
+            appendLog("VPN consent is granted, but a concentrator URL is required to establish the leased TUN.")
+            return
+        }
+        if (udpHost.isBlank() || udpPort == null || udpPort !in 1..65535) {
+            runner.recordVpnAudit("granted", false, false, "A reachable direct UDP host and valid port are required to establish the TUN.")
+            appendLog("Enter the public direct UDP host and a valid port before running the TUN audit.")
+            return
+        }
+        if (!runner.isLikelyEmulator() && udpHost == "10.0.2.2") {
+            runner.recordVpnAudit("granted", false, false, "10.0.2.2 is the Android emulator host alias, not a physical-device concentrator address.")
+            appendLog("10.0.2.2 is emulator-only. Enter the public UDP host for the physical-device test.")
+            return
+        }
+        runCatching { controller.syncSession(httpUrl, null, null, udpHost, udpPort, null) }.onFailure { err ->
+            runner.recordVpnAudit("granted", false, false, "Invalid concentrator URL: ${err.message}")
+            appendLog("VPN audit could not start: ${err.message}")
+            return
+        }
+
+        vpnAuditPending = true
+        val serviceIntent = Intent(this, StrataVpnService::class.java).apply {
+            action = StrataVpnService.ACTION_START
+            putExtra(StrataVpnService.EXTRA_HTTP_URL, httpUrl)
+            putExtra(StrataVpnService.EXTRA_UDP_HOST, udpHost)
+            putExtra(StrataVpnService.EXTRA_UDP_PORT, udpPort)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+        }.onFailure { err ->
+            vpnAuditPending = false
+            runner.recordVpnAudit("granted", false, false, "VPN service failed to start: ${err.message}")
+            appendLog("VPN service failed to start: ${err.message}")
+            return
+        }
+
+        appendLog("VPN consent granted. Starting StrataVpnService and waiting for Android TUN establishment...")
+        scope.launch {
+            delay(30_000)
+            if (vpnAuditPending) {
+                vpnAuditPending = false
+                runner.recordVpnAudit(
+                    outcome = "granted",
+                    tunEstablished = false,
+                    safeFallbackVerified = false,
+                    detail = "VPN service did not report an active TUN interface within 30 seconds.",
+                )
+                appendLog("VPN audit timed out: no active TUN interface was confirmed.")
+            }
         }
     }
 
@@ -254,22 +352,36 @@ class PhysicalVerificationActivity : Activity(), StrataDualLinkController.EventL
         if (requestCode == VPN_VERIFY_REQ_CODE) {
             if (resultCode == RESULT_OK) {
                 controller.notifyVpnPermissionGranted()
-                runner.recordVpnAudit(
-                    outcome = "granted",
-                    tunEstablished = true,
-                    safeFallbackVerified = true,
-                    detail = "User granted VpnService consent dialog",
-                )
-                appendLog("VPN consent GRANTED and recorded.")
+                startVpnAuditTunnel()
             } else {
                 controller.notifyVpnPermissionDenied()
-                runner.recordVpnAudit(
-                    outcome = "denied",
-                    tunEstablished = false,
-                    safeFallbackVerified = true,
-                    detail = "User declined VpnService dialog; HTTPS Dual-Radio fallback remains active",
-                )
-                appendLog("VPN consent DENIED — safe HTTPS Dual-Radio fallback verified & recorded.")
+                appendLog("VPN consent denied. Probing HTTPS Dual-Radio to verify the fallback...")
+                controller.probeRadios { result ->
+                    runOnUiThread {
+                        val probeSucceeded = result.getOrNull()?.optBoolean("ok") == true
+                        val fallbackVerified =
+                            probeSucceeded &&
+                            controller.connectionState in setOf("connected", "degraded") &&
+                            controller.radioManager.activeSlots().isNotEmpty()
+                        runner.recordVpnAudit(
+                            outcome = "denied",
+                            tunEstablished = false,
+                            safeFallbackVerified = fallbackVerified,
+                            detail = if (fallbackVerified) {
+                                "User declined VpnService consent; a fresh HTTPS Dual-Radio probe succeeded and at least one radio remains active."
+                            } else {
+                                "User declined VpnService consent, but the post-denial HTTPS Dual-Radio probe did not establish a usable fallback."
+                            },
+                        )
+                        appendLog(
+                            if (fallbackVerified) {
+                                "VPN consent DENIED — post-denial HTTPS Dual-Radio fallback confirmed."
+                            } else {
+                                "VPN consent DENIED — HTTPS Dual-Radio fallback probe failed; PH-6 not passed."
+                            }
+                        )
+                    }
+                }
             }
         }
     }
@@ -277,6 +389,35 @@ class PhysicalVerificationActivity : Activity(), StrataDualLinkController.EventL
     override fun onBridgeEvent(eventType: String, payload: JSONObject) {
         if (eventType == "state_changed" || eventType == "radio_changed") {
             runOnUiThread { renderRadios(payload) }
+        }
+        if (eventType == "vpn_changed") {
+            runOnUiThread {
+                if (vpnAuditPending) {
+                    when (payload.optString("vpnState")) {
+                        "active" -> {
+                            vpnAuditPending = false
+                            runner.recordVpnAudit(
+                                outcome = "granted",
+                                tunEstablished = true,
+                                safeFallbackVerified = false,
+                                detail = "StrataVpnService reached active after Android VpnService.Builder.establish() returned a TUN descriptor.",
+                            )
+                            appendLog("VPN TUN ESTABLISHED — confirmed by StrataVpnService active state.")
+                        }
+                        "error" -> {
+                            vpnAuditPending = false
+                            val detail = payload.optJSONObject("lastError")?.optString("message")?.takeIf { it.isNotBlank() } ?: "StrataVpnService failed before TUN establishment."
+                            runner.recordVpnAudit(
+                                outcome = "granted",
+                                tunEstablished = false,
+                                safeFallbackVerified = false,
+                                detail = detail,
+                            )
+                            appendLog("VPN TUN NOT ESTABLISHED: $detail")
+                        }
+                    }
+                }
+            }
         }
     }
 

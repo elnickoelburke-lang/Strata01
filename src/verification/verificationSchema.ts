@@ -203,7 +203,7 @@ export const REQUIRED_PHYSICAL_HARDWARE_CHECKS: Array<{
     id: 'PH-6',
     name: 'Android VpnService Consent & Safe Fallback / TUN Verification',
     category: 'physical_vpn',
-    requirement: 'Live Android OS VpnService consent dialog verified (either TUN 10.88.0.2/24 established OR denial safely falls back to HTTPS Dual-Radio).',
+    requirement: 'Live Android OS VpnService consent dialog verified; grant passes only after StrataVpnService reports an established lease-backed TUN, while denial passes only when an established HTTPS Dual-Radio session remains available.',
   },
   {
     id: 'PH-7',
