@@ -4526,7 +4526,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       }
 
       const summary = deviceKeyRegistry.getSummary();
-      auditLedger.append('DEVICE_KEY_SYNCED', clientIp, session.cid, {
+      auditLedger.append('DEVICE_KEY_SYNCED', clientIp, null, {
         syncedCount,
         activeCount: summary.activeCount,
         revokedCount: summary.revokedCount,
@@ -4548,7 +4548,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     const result = deviceKeyRegistry.verifyPresentedSecret(deviceKey);
 
     if (!result.valid || !result.entry) {
-      auditLedger.append('DEVICE_KEY_REJECTED', clientIp, session.cid, {
+      auditLedger.append('DEVICE_KEY_REJECTED', clientIp, null, {
         reason: result.reason || 'Key rejected',
       });
       res.status(403).json({
@@ -4558,7 +4558,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       return;
     }
 
-    auditLedger.append('DEVICE_KEY_VERIFIED', clientIp, session.cid, {
+    auditLedger.append('DEVICE_KEY_VERIFIED', clientIp, null, {
       deviceName: result.entry.deviceName,
       platform: result.entry.platform,
       keyPrefix: result.entry.keyPrefix,
