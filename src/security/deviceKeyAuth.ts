@@ -103,3 +103,23 @@ export class StrataDeviceKeyRegistry {
     };
   }
 }
+
+
+/**
+ * Verify the separate fleet-administrator credential. A normal Strata session token
+ * is deliberately insufficient for fleet-wide key registration or revocation.
+ */
+export function verifyFleetAdminToken(
+  presentedToken: string,
+  configuredToken: string | undefined = process.env.STRATA_FLEET_ADMIN_TOKEN
+): boolean {
+  const expected = (configuredToken ?? '').trim();
+  const presented = presentedToken.trim();
+  if (expected.length < 32 || presented.length !== expected.length) {
+    return false;
+  }
+  const expectedBytes = Buffer.from(expected, 'utf8');
+  const presentedBytes = Buffer.from(presented, 'utf8');
+  return expectedBytes.length === presentedBytes.length &&
+    crypto.timingSafeEqual(expectedBytes, presentedBytes);
+}
