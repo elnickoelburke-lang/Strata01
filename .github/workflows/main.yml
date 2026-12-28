@@ -130,6 +130,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nftables conntrack iproute2
           sudo bash scripts/gateway/test-netns.sh native/rust-linux/target/release/strata-native
+      - name: Validate installed systemd gateway service unit
+        id: gateway_systemd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y systemd
+          sudo groupadd --system strata || true
+          sed \
+            -e 's#^EnvironmentFile=.*#EnvironmentFile=-/dev/null#' \
+            -e 's#^ExecStartPre=.*#ExecStartPre=/bin/true#' \
+            -e 's#^ExecStart=.*#ExecStart=/bin/true#' \
+            -e 's#^ExecStopPost=.*#ExecStopPost=/bin/true#' \
+            deploy/systemd/strata-gateway.service > /tmp/strata-gateway-ci.service
+          sudo systemd-analyze verify /tmp/strata-gateway-ci.service
       - name: Upload Linux binary artifact
         uses: actions/upload-artifact@v4
         with:
@@ -298,6 +311,17 @@ jobs:
             adb logcat -d AndroidRuntime:E '*:S' | tee /tmp/android-runtime.log
             ! grep -q "FATAL EXCEPTION" /tmp/android-runtime.log
             echo "PhysicalVerificationActivity launched cleanly on AVD (ci_emulator)."
+            # Exercise the real VPN service STOP path without requiring VPN consent or a remote concentrator.
+            adb shell am startservice -n io.strata.duallink.verify/io.strata.duallink.StrataVpnService -a io.strata.duallink.STOP_VPN
+            sleep 1
+            adb shell am start -W -n io.strata.duallink.verify/io.strata.duallink.MainActivity
+            sleep 2
+            adb shell dumpsys package io.strata.duallink.verify > /tmp/strata-package.txt
+            grep -q 'io.strata.duallink.StrataVpnService' /tmp/strata-package.txt
+            grep -q 'android.net.VpnService' /tmp/strata-package.txt
+            adb logcat -d AndroidRuntime:E '*:S' | tee /tmp/android-runtime-final.log
+            ! grep -q "FATAL EXCEPTION" /tmp/android-runtime-final.log
+            echo "VPN service STOP command, main Activity launch, and VPN service manifest registration verified on AVD (ci_emulator)."
       - name: Emit machine-readable Emulator Smoke checks JSON (provenance=ci_emulator)
         if: always()
         env:
