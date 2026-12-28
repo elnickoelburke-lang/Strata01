@@ -98,6 +98,16 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
     }
     let gateway: Ipv4Addr = gateway_ipv4.parse().map_err(|_| "invalid gateway IPv4 address")?;
     if pool_prefix != 24 || !(576..=9000).contains(&mtu) { return Err("gateway requires an IPv4 /24 pool and valid MTU".into()); }
+    let forwarding = Command::new("sysctl").args(["-n", "net.ipv4.ip_forward"]).output()
+        .map_err(|e| format!("cannot inspect IPv4 forwarding state: {e}"))?;
+    if !forwarding.status.success() || String::from_utf8_lossy(&forwarding.stdout).trim() != "1" {
+        return Err("IPv4 forwarding is not enabled; run the administrator forwarding setup first".into());
+    }
+    let nft = Command::new("nft").args(["list", "table", "inet", "strata_gateway"]).status()
+        .map_err(|e| format!("cannot inspect Strata nftables gateway table: {e}"))?;
+    if !nft.success() {
+        return Err("Strata nftables forwarding table is not installed; gateway remains unavailable".into());
+    }
     let path = Path::new(socket_path);
     let parent = path.parent().ok_or("gateway socket path must have a parent directory")?;
     fs::create_dir_all(parent).map_err(|e| format!("cannot create gateway runtime directory: {e}"))?;
