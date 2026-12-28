@@ -1598,6 +1598,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
   const bindPort = options.port !== undefined ? options.port : PORT;
   const bindUdpPort = options.udpPort !== undefined ? options.udpPort : UDP_PORT;
   const enableVite = options.enableVite !== undefined ? options.enableVite : true;
+  let gatewayIpc: GatewayIpcClient | null = null;
 
   const app = express();
   app.set('trust proxy', 1);
@@ -1934,6 +1935,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       network: {
         ...session.tunnelLease,
         leaseExpiresAt: session.lastActivityAt + SESSION_TTL_MS,
+        gatewayReady: gatewayIpc?.isConnected ?? false,
       },
       serverTimeMs: Date.now(),
       authenticatedDevice,
@@ -4723,7 +4725,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
 
   // Real Authenticated UDP4 Dual-Link Bonding Ingress (Native Rust/Linux + Android)
   const udpServer = dgram.createSocket('udp4');
-  const gatewayIpc = new GatewayIpcClient(
+  gatewayIpc = new GatewayIpcClient(
     process.env.STRATA_GATEWAY_SOCKET || '/run/strata/gateway.sock',
     (cid, destinationIpv4, packet) => {
       const session = sessions.get(cid);
@@ -4808,8 +4810,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         session.seenTunnelPacketKeys.add(tunnelPacketKey);
 
         // Forward only through the privileged, lease-aware Linux gateway sidecar. No echo fallback.
-        if (!gatewayIpc.sendPacket(session.cid, session.tunnelLease.tunnelIpv4, clearIp)) {
-          gatewayIpc.connect();
+        if (!gatewayIpc?.sendPacket(session.cid, session.tunnelLease.tunnelIpv4, clearIp)) {
+          gatewayIpc?.connect();
         }
       } catch {
         udpAuthFailures += 1;
@@ -4899,7 +4901,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         }
       }
     }
-    gatewayIpc.close();
+    gatewayIpc?.close();
     await new Promise<void>((resolve) => wss.close(() => resolve()));
     await new Promise<void>((resolve) => server.close(() => resolve()));
     try {
