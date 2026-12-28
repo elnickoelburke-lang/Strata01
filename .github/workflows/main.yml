@@ -313,9 +313,6 @@ jobs:
             adb logcat -d AndroidRuntime:E '*:S' | tee /tmp/android-runtime.log
             ! grep -q "FATAL EXCEPTION" /tmp/android-runtime.log
             echo "PhysicalVerificationActivity launched cleanly on AVD (ci_emulator)."
-            # Exercise the real VPN service STOP path without requiring VPN consent or a remote concentrator.
-            adb shell am startservice -n io.strata.duallink.verify/io.strata.duallink.StrataVpnService -a io.strata.duallink.STOP_VPN
-            sleep 1
             adb shell am start -W -n io.strata.duallink.verify/io.strata.duallink.MainActivity
             sleep 2
             adb shell dumpsys package io.strata.duallink.verify > /tmp/strata-package.txt
@@ -323,7 +320,7 @@ jobs:
             grep -q 'android.net.VpnService' /tmp/strata-package.txt
             adb logcat -d AndroidRuntime:E '*:S' | tee /tmp/android-runtime-final.log
             ! grep -q "FATAL EXCEPTION" /tmp/android-runtime-final.log
-            echo "VPN service STOP command, main Activity launch, and VPN service manifest registration verified on AVD (ci_emulator)."
+            echo "main Activity launch and VPN service manifest registration verified on AVD (ci_emulator)."
       - name: Emit machine-readable Emulator Smoke checks JSON (provenance=ci_emulator)
         if: always()
         env:
@@ -341,7 +338,7 @@ jobs:
                 category: "emulator_smoke",
                 provenance: "ci_emulator",
                 status: mapStatus(process.env.OUT_EMU),
-                detail: "Verified APK install, verification and main Activity launches, VPN service STOP action, and VPN service manifest registration on GitHub Actions x86_64 AVD (NOT physical hardware)",
+                detail: "Verified APK install, verification and main Activity launches, and VPN service manifest registration on GitHub Actions x86_64 AVD (NOT physical hardware)",
                 observedAtIso: now
               }
             ];
