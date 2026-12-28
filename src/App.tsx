@@ -17,7 +17,7 @@ import { NativeKitView } from './components/NativeKitView';
 import { SystemSelfModelView } from './components/SystemSelfModelView';
 import { FleetBillingView } from './components/FleetBillingView';
 
-type AppTab = 'home' | 'tunnel' | 'self-model' | 'handoff' | 'native' | 'fleet';
+type AppTab = 'home' | 'tunnel' | 'self-model' | 'handoff' | 'native' | 'fleet' | 'test';
 
 const TABS: Array<{ id: AppTab; label: string }> = [
   { id: 'home', label: 'Overview' },
@@ -26,6 +26,7 @@ const TABS: Array<{ id: AppTab; label: string }> = [
   { id: 'handoff', label: 'Phone Handoff' },
   { id: 'native', label: 'Native Kit' },
   { id: 'fleet', label: 'Fleet & Billing' },
+  { id: 'test', label: 'Physical Test' },
 ];
 
 export default function App() {
@@ -101,6 +102,12 @@ export default function App() {
     } finally {
       setRunningHardValidation(false);
     }
+  };
+
+  const handleRunPhysicalTestPack = async () => {
+    if (runningSelfTest || runningHardValidation) return;
+    await handleRunSelfTest();
+    await handleRunHardValidation();
   };
 
   const handleQuickTransferCta = () => {
@@ -256,6 +263,32 @@ export default function App() {
 
         {tab === 'native' && <NativeKitView client={clientRef.current} snapshot={snapshot} />}
 
+        {tab === 'test' && (
+          <section className="max-w-5xl mx-auto w-full px-4 sm:px-6 py-8 space-y-6">
+            <div>
+              <p className="text-xs font-semibold tracking-[0.18em] uppercase text-cyan-500">Temporary verification workspace</p>
+              <h1 className="mt-2 text-3xl font-semibold text-slate-50">Strata physical test centre</h1>
+              <p className="mt-2 max-w-3xl text-sm text-slate-400">Run the automated software-side checks here, then use the guided physical checks on two real Android devices. Browser tests cannot prove radio bonding, Android VPN/TUN behaviour or real-device failover.</p>
+            </div>
+            <div className="rounded-2xl border border-slate-800 bg-[#0B1019] p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div><p className="font-semibold text-slate-100">Automated test pack</p><p className="mt-1 text-xs text-slate-400">Architecture self-test followed by hard-condition validation.</p></div>
+                <button type="button" disabled={runningSelfTest || runningHardValidation} onClick={() => void handleRunPhysicalTestPack()} className="rounded-xl bg-cyan-400 px-5 py-3 text-sm font-semibold text-slate-950 disabled:opacity-50">{runningSelfTest || runningHardValidation ? 'Running tests…' : 'Run all automated tests'}</button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="rounded-xl bg-slate-900 p-4"><p className="text-sm font-semibold text-slate-200">Architecture self-test</p><p className="mt-1 text-xs text-slate-400">{runningSelfTest ? 'Running' : selfTestResults.length ? `${selfTestResults.filter(x => x.passed).length}/${selfTestResults.length} passed` : 'Not run yet'}</p></div>
+                <div className="rounded-xl bg-slate-900 p-4"><p className="text-sm font-semibold text-slate-200">Hard-condition validation</p><p className="mt-1 text-xs text-slate-400">{runningHardValidation ? 'Running' : hardValidationResults.length ? `${hardValidationResults.filter(x => x.passed).length}/${hardValidationResults.length} passed` : 'Not run yet'}</p></div>
+              </div>
+              {[...selfTestResults, ...hardValidationResults].length > 0 && <div className="space-y-2">{[...selfTestResults, ...hardValidationResults].map((r, i) => <div key={i} className="flex items-start justify-between gap-3 rounded-lg border border-slate-800 px-3 py-2 text-xs"><span className="text-slate-300">{r.name}</span><span className={r.passed ? 'text-emerald-400' : 'text-rose-400'}>{r.passed ? 'PASS' : 'FAIL'}{r.detail ? ` · ${r.detail}` : ''}</span></div>)}</div>}
+            </div>
+            <div className="rounded-2xl border border-amber-500/30 bg-amber-950/20 p-5 space-y-3">
+              <h2 className="font-semibold text-amber-100">Physical checks — two real Android devices</h2>
+              <p className="text-xs text-amber-200/70">These are manual evidence checkpoints. Mark them only after the stated behaviour is observed on hardware.</p>
+              {['Device 1 and Device 2 identified; Android versions and build IDs recorded','Both devices discover and establish the intended Strata session','Real Wi-Fi and cellular path availability confirmed on Device 1','Transport continues after Wi-Fi interruption with cellular path retained','SemantLink receiver on Device 2 receives and validates the transmitted frames','Android VPN permission and TUN path confirmed where applicable','Recovery, final receiver acknowledgement and logs captured'].map((item) => <label key={item} className="flex items-start gap-3 text-sm text-slate-200"><input type="checkbox" className="mt-1 accent-cyan-400" /><span>{item}</span></label>)}
+            </div>
+            <div className="rounded-xl border border-slate-800 p-4 text-xs text-slate-400">Evidence rule: automated PASS results are software checks only. Physical verification remains pending until device logs and observed outcomes are recorded. No test here silently changes system permissions or radio settings.</div>
+          </section>
+        )}
         {tab === 'fleet' && <FleetBillingView snapshot={snapshot} />}
       </main>
 
