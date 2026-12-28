@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Command;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixListener;
 
 const VERSION: u8 = 1;
 const REGISTER: u8 = 1;
@@ -112,8 +112,6 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
     fs::set_permissions(path, fs::Permissions::from_mode(0o660)).map_err(|e| format!("cannot secure gateway IPC socket: {e}"))?;
     println!("[GATEWAY] TUN {tun_name} at {cidr}, MTU {mtu}; awaiting authenticated Node IPC");
 
-    let tun = tokio::fs::File::from_std(tun);
-    let (mut tun_read, mut tun_write) = tokio::io::split(tun);
     let tun = tokio::fs::File::from_std(tun);
     let (mut tun_read, mut tun_write) = tokio::io::split(tun);
     let mut tun_buf = vec![0u8; usize::from(mtu).max(1500)];
