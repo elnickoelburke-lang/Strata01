@@ -226,9 +226,9 @@ export default function App() {
         {tab === 'test' && (
           <section className="max-w-5xl mx-auto w-full px-4 sm:px-6 py-8 space-y-6">
             <div>
-              <p className="text-xs font-semibold tracking-[0.18em] uppercase text-cyan-500">Temporary verification workspace</p>
-              <h1 className="mt-2 text-3xl font-semibold text-slate-50">Strata physical test centre</h1>
-              <p className="mt-2 max-w-3xl text-sm text-slate-400">Run the automated software-side checks here, then use the guided physical checks on two real Android devices. Browser tests cannot prove radio bonding, Android VPN/TUN behaviour or real-device failover.</p>
+              <p className="text-xs font-semibold tracking-[0.18em] uppercase text-blue-700">Temporary verification workspace</p>
+              <h1 className="mt-2 text-3xl font-semibold text-slate-950">Strata physical test centre</h1>
+              <p className="mt-2 max-w-3xl text-sm text-slate-600">Run the automated software-side checks here, then use the guided physical checks on two real Android devices. Browser tests cannot prove radio bonding, Android VPN/TUN behaviour or real-device failover.</p>
             </div>
             <div className="rounded-2xl border border-slate-800 bg-[#0B1019] p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -244,15 +244,15 @@ export default function App() {
             <div className="rounded-2xl border border-amber-500/30 bg-amber-950/20 p-5 space-y-3">
               <h2 className="font-semibold text-amber-100">Physical checks — two real Android devices</h2>
               <p className="text-xs text-amber-200/70">These are manual evidence checkpoints. Mark them only after the stated behaviour is observed on hardware.</p>
-              {['Device 1 and Device 2 identified; Android versions and build IDs recorded','Both devices discover and establish the intended Strata session','Real Wi-Fi and cellular path availability confirmed on Device 1','Transport continues after Wi-Fi interruption with cellular path retained','SemantLink receiver on Device 2 receives and validates the transmitted frames','Android VPN permission and TUN path confirmed where applicable','Recovery, final receiver acknowledgement and logs captured'].map((item) => <label key={item} className="flex items-start gap-3 text-sm text-slate-200"><input type="checkbox" className="mt-1 accent-cyan-400" /><span>{item}</span></label>)}
+              {['Device 1 and Device 2 identified; Android versions and build IDs recorded','Both devices discover and establish the intended Strata session','Real Wi-Fi and cellular path availability confirmed on Device 1','Transport continues after Wi-Fi interruption with cellular path retained','SemantLink receiver on Device 2 receives and validates the transmitted frames','Android VPN permission and TUN path confirmed where applicable','Recovery, final receiver acknowledgement and logs captured'].map((item) => <label key={item} className="flex items-start gap-3 text-sm text-amber-950"><input type="checkbox" className="mt-1 accent-cyan-400" /><span>{item}</span></label>)}
             </div>
-            <div className="rounded-xl border border-slate-800 p-4 text-xs text-slate-400">Evidence rule: automated PASS results are software checks only. Physical verification remains pending until device logs and observed outcomes are recorded. No test here silently changes system permissions or radio settings.</div>
+            <div className="rounded-xl border border-slate-200 p-4 text-xs text-slate-600">Evidence rule: automated PASS results are software checks only. Physical verification remains pending until device logs and observed outcomes are recorded. No test here silently changes system permissions or radio settings.</div>
           </section>
         )}
         {tab === 'fleet' && <FleetBillingView snapshot={snapshot} />}
       </main>
 
-      <footer className="border-t border-slate-800/80 mt-8 py-4 px-6">
+      <footer className="border-t border-slate-200 mt-8 py-4 px-6">
         <div className="max-w-[1440px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
           <span>Strata Universal Multi-Path Transport</span>
           <span>Live Edge Bonding Concentrator · 36-Byte STRA v1 Binary Framing · XOR-FEC</span>
