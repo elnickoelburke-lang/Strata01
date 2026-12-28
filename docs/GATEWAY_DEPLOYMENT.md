@@ -61,4 +61,4 @@ Install the host prerequisites (`iproute2`, `nftables`, and `conntrack`/`conntra
 
 The first gateway release is IPv4-only and does not advertise a custom DNS server. The nftables script intentionally blocks access to private/internal destinations; administrators must not widen those rules without an explicit security review.
 
-CI unit tests and builds do not prove live forwarding. Before production use, run a privileged Linux network-namespace integration test with two client leases, a controlled upstream service, NAT return traffic, duplicate delivery, lease revocation, and sidecar restart. Physical Android/Linux device validation is a separate acceptance step.
+CI includes a privileged Linux network-namespace integration test with two client leases, a controlled upstream UDP service, NAT, and return traffic through Node IPC. This validates the core gateway path on the CI host, but it does not replace deployment-host validation, duplicate/revocation/restart stress tests, or physical Android/Linux device validation.
