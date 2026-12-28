@@ -138,7 +138,14 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
             tokio::select! {
                 read_result = reader.read(&mut stream_chunk) => {
                     let count = match read_result {
-                        Ok(0) | Err(_) => break 'connection,
+                        Ok(0) => {
+                            if debug { println!("[GATEWAY] Node IPC reached EOF"); }
+                            break 'connection;
+                        }
+                        Err(error) => {
+                            if debug { println!("[GATEWAY] Node IPC read error: {error}"); }
+                            break 'connection;
+                        }
                         Ok(count) => count,
                     };
                     ipc_buffer.extend_from_slice(&stream_chunk[..count]);
@@ -148,14 +155,21 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
                         let frame_len = u32::from_be_bytes([
                             ipc_buffer[0], ipc_buffer[1], ipc_buffer[2], ipc_buffer[3]
                         ]) as usize;
-                        if !(HEADER_LEN..=MAX_FRAME_LEN).contains(&frame_len) { break 'connection; }
+                        if !(HEADER_LEN..=MAX_FRAME_LEN).contains(&frame_len) {
+                            if debug { println!("[GATEWAY] invalid IPC frame length {frame_len}"); }
+                            break 'connection;
+                        }
                         if ipc_buffer.len() < 4 + frame_len { break; }
                         let body = ipc_buffer[4..4 + frame_len].to_vec();
                         ipc_buffer.drain(..4 + frame_len);
                         let (kind, cid, address, payload) = match parse_body(&body) {
                             Ok(parsed) => parsed,
-                            Err(_) => break 'connection,
+                            Err(error) => {
+                                if debug { println!("[GATEWAY] invalid IPC body: {error}"); }
+                                break 'connection;
+                            }
                         };
+                        if debug { println!("[GATEWAY] received IPC kind {kind}, payload {} bytes", payload.len()); }
                         match kind {
                             REGISTER if payload.is_empty() => {
                                 let address_text = address.to_string();
@@ -181,13 +195,25 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
                                 }
                             }
                             PACKET => {
-                                if leases.get(&cid) != Some(&address) { break 'connection; }
+                                if leases.get(&cid) != Some(&address) {
+                                    if debug { println!("[GATEWAY] rejected packet with no matching CID/address lease"); }
+                                    break 'connection;
+                                }
                                 let (source, _) = match validate_packet(payload) {
                                     Ok(pair) => pair,
-                                    Err(_) => break 'connection,
+                                    Err(error) => {
+                                        if debug { println!("[GATEWAY] rejected malformed packet: {error}"); }
+                                        break 'connection;
+                                    }
                                 };
-                                if source != address || payload.len() > usize::from(mtu) { break 'connection; }
-                                if tun_write.write_all(payload).await.is_err() { break 'connection; }
+                                if source != address || payload.len() > usize::from(mtu) {
+                                    if debug { println!("[GATEWAY] rejected packet source/MTU mismatch"); }
+                                    break 'connection;
+                                }
+                                if tun_write.write_all(payload).await.is_err() {
+                                    if debug { println!("[GATEWAY] TUN injection failed"); }
+                                    break 'connection;
+                                }
                                 if debug { println!("[GATEWAY] injected {} bytes for lease {address}", payload.len()); }
                             }
                             _ => break 'connection,
