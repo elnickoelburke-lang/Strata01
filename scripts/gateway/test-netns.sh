@@ -15,7 +15,6 @@ PEER="strata-veth1"
 SOCKET_DIR="/run/strata-gateway-netns"
 STATE_FILE="$SOCKET_DIR/gateway-sysctl.state"
 SOCKET="$SOCKET_DIR/gateway.sock"
-OLD_FORWARD="0"
 
 if [[ ! -x "$BINARY" ]]; then
   echo "Linux binary not found or not executable: $BINARY" >&2
@@ -60,7 +59,7 @@ cleanup() {
   fi
   if ip netns list | grep -q "^$GW_NS"; then
     ip netns exec "$GW_NS" env STRATA_GATEWAY_TUN="$TUN" STRATA_GATEWAY_STATE_FILE="$STATE_FILE" bash "$ROOT/scripts/gateway/cleanup-forwarding.sh" >/dev/null 2>&1
-    fi
+  fi
   ip netns delete "$GW_NS" >/dev/null 2>&1
   ip netns delete "$UP_NS" >/dev/null 2>&1
   rm -rf "$SOCKET_DIR"
@@ -78,7 +77,6 @@ chmod 0750 "$SOCKET_DIR"
 
 ip netns add "$GW_NS"
 ip netns add "$UP_NS"
-OLD_FORWARD="$(ip netns exec "$GW_NS" sysctl -n net.ipv4.ip_forward)"
 ip link add "$UPLINK" type veth peer name "$PEER"
 ip link set "$UPLINK" netns "$GW_NS"
 ip link set "$PEER" netns "$UP_NS"
