@@ -36,6 +36,7 @@ class StrataBondingEngine(
         val prefixLength: Int,
         val mtu: Int,
         val leaseId: String,
+        val gatewayReady: Boolean,
     )
 
     data class SessionCredentials(
@@ -155,6 +156,7 @@ class StrataBondingEngine(
         val prefixLength = json.getInt("prefixLength")
         val mtu = json.getInt("mtu")
         val leaseId = json.getString("leaseId")
+        val gatewayReady = json.optBoolean("gatewayReady", false)
         val ipv4Pattern = Regex("^(?:[0-9]{1,3}\\.){3}[0-9]{1,3}$")
         require(ipv4Pattern.matches(tunnelIpv4) && tunnelIpv4.split('.').all { it.toInt() in 0..255 }) {
             "Session lease contains an invalid tunnel IPv4 address"
@@ -165,7 +167,8 @@ class StrataBondingEngine(
         require(prefixLength == 32) { "Unsupported tunnel lease prefix length" }
         require(mtu in 576..9000) { "Session lease contains an invalid MTU" }
         require(leaseId.isNotBlank()) { "Session lease ID is missing" }
-        return TunnelNetworkConfig(tunnelIpv4, gatewayIpv4, prefixLength, mtu, leaseId)
+        require(gatewayReady) { "Linux gateway sidecar is not connected; refusing to establish a default-route VPN" }
+        return TunnelNetworkConfig(tunnelIpv4, gatewayIpv4, prefixLength, mtu, leaseId, gatewayReady)
     }
 
     suspend fun ensureSessionNetwork(httpBaseUrl: String): SessionCredentials = withContext(Dispatchers.IO) {
