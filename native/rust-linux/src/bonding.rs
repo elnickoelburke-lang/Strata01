@@ -100,6 +100,8 @@ pub struct TunnelNetworkConfig {
     pub mtu: u16,
     #[serde(rename = "leaseId")]
     pub lease_id: String,
+    #[serde(rename = "gatewayReady")]
+    pub gateway_ready: bool,
 }
 
 impl TunnelNetworkConfig {
@@ -113,6 +115,9 @@ impl TunnelNetworkConfig {
         }
         if !(576..=9000).contains(&self.mtu) {
             return Err("Session lease contains an invalid MTU".into());
+        }
+        if !self.gateway_ready {
+            return Err("Linux gateway sidecar is not connected; refusing to start tunnel".into());
         }
         if self.lease_id.trim().is_empty() {
             return Err("Session lease ID is missing".into());
@@ -808,6 +813,7 @@ mod tunnel_network_config_tests {
             prefix_length: 32,
             mtu: 1380,
             lease_id: "lease-test-01".into(),
+            gateway_ready: true,
         }
     }
 
