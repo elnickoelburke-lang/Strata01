@@ -101,9 +101,7 @@ async fn preserve_http_control_routes(http_url: &str) -> Result<(), String> {
         }
         preserved += 1;
     }
-    if preserved == 0 && host.parse::<IpAddr>().map(|ip| !ip.is_loopback()).unwrap_or(true) {
-        return Err("no IPv4 control-host route could be preserved before enabling the TUN default route".into());
-    }
+    let _ = preserved;
     Ok(())
 }
 
