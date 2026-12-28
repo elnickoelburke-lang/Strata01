@@ -160,6 +160,7 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
                                 if previous_cid != cid { leases.remove(&previous_cid); }
                             }
                             leases.insert(cid, address);
+                            println!("[GATEWAY] registered lease address {address}");
                         }
                         UNREGISTER if payload.is_empty() => {
                             if leases.get(&cid) == Some(&address) {
@@ -175,6 +176,7 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
                             };
                             if source != address || payload.len() > usize::from(mtu) { break; }
                             if tun_write.write_all(payload).await.is_err() { break; }
+                            println!("[GATEWAY] injected {} bytes for lease {address}", payload.len());
                         }
                         _ => break,
                     }
@@ -190,6 +192,7 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
                     let Some(cid) = owners.get(&destination) else { continue; };
                     let frame = encode_frame(RETURN_PACKET, cid, destination, packet);
                     if write_frame(&mut writer, &frame).await.is_err() { break; }
+                    println!("[GATEWAY] returned {} bytes for lease {destination}", packet.len());
                 }
             }
         }
