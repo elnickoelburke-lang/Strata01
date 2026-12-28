@@ -1,6 +1,6 @@
 # Strata Linux Gateway Deployment
 
-The gateway is a separate privileged process. The Node.js concentrator remains unprivileged and retains ownership of session authentication, CID/token validation, P-384/AES-GCM verification, lease allocation, UDP peer tracking, and return-path encryption.
+Install the host prerequisites (`iproute2`, `nftables`, and `conntrack`/`conntrack-tools`) before setup. The gateway is a separate privileged process. The Node.js concentrator remains unprivileged and retains ownership of session authentication, CID/token validation, P-384/AES-GCM verification, lease allocation, UDP peer tracking, and return-path encryption.
 
 ## Components
 
