@@ -53,7 +53,9 @@ async function main(): Promise<void> {
     assert.equal(client.isConnected, true, 'gateway sidecar did not accept Node IPC');
     for (const session of sessions) {
       const packet = makeUdpPacket(session.source, session.sourcePort, session.payload);
-      assert.equal(client.sendPacket(session.cid, session.source, packet), true);
+      const sent = client.sendPacket(session.cid, session.source, packet);
+      process.stdout.write(`IPC send ${session.cid} (${session.source}): ${sent}\n`);
+      assert.equal(sent, true);
     }
     await Promise.race([
       allReceived,
