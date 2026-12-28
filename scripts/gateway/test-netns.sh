@@ -98,7 +98,7 @@ STRATA_GATEWAY_IPV4="10.88.0.1" \
 STRATA_GATEWAY_MTU="1380" \
   bash "$ROOT/scripts/gateway/configure-forwarding.sh"
 
-"$BINARY" gateway --socket-path "$SOCKET" --tun-name "$TUN" --gateway-ipv4 10.88.0.1 --pool-prefix 24 --mtu 1380 \
+STRATA_GATEWAY_DEBUG=1 "$BINARY" gateway --socket-path "$SOCKET" --tun-name "$TUN" --gateway-ipv4 10.88.0.1 --pool-prefix 24 --mtu 1380 \
   >/tmp/strata-gateway-sidecar.log 2>&1 &
 GATEWAY_PID=$!
 
