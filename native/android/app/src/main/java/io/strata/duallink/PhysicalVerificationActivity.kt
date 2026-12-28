@@ -11,6 +11,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.view.ViewGroup
+import android.text.InputType
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -51,6 +52,8 @@ class PhysicalVerificationActivity : Activity(), StrataDualLinkController.EventL
     private lateinit var hardwareBanner: TextView
     private lateinit var radioView: TextView
     private lateinit var urlInput: EditText
+    private lateinit var udpHostInput: EditText
+    private lateinit var udpPortInput: EditText
     private lateinit var logView: TextView
     private var vpnAuditPending = false
 
@@ -123,6 +126,32 @@ class PhysicalVerificationActivity : Activity(), StrataDualLinkController.EventL
             ).apply { topMargin = 14 }
         }
 
+        udpHostInput = EditText(this).apply {
+            hint = "Direct UDP Host (public VPS/Linux; required for TUN test)"
+            setText(if (isEmu) controller.udpHost else "")
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setHintTextColor(Color.parseColor("#64748B"))
+            setBackgroundColor(Color.parseColor("#0F172A"))
+            setPadding(24, 18, 24, 18)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = 10 }
+        }
+        udpPortInput = EditText(this).apply {
+            hint = "Direct UDP Port"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(controller.udpPort.toString())
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setHintTextColor(Color.parseColor("#64748B"))
+            setBackgroundColor(Color.parseColor("#0F172A"))
+            setPadding(24, 18, 24, 18)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = 10 }
+        }
+
         val btnRunBaseline = makeBtn("1. Run Dual-Radio + P-384 + Contract v1.1.0 Suite", primary = true) {
             runBaselineSuite(exportPairing = true)
         }
@@ -156,6 +185,8 @@ class PhysicalVerificationActivity : Activity(), StrataDualLinkController.EventL
         col.addView(hardwareBanner)
         col.addView(radioView)
         col.addView(urlInput)
+        col.addView(udpHostInput)
+        col.addView(udpPortInput)
         col.addView(btnRunBaseline)
         col.addView(btnCopyPairing)
         col.addView(btnFailover)
@@ -256,12 +287,24 @@ class PhysicalVerificationActivity : Activity(), StrataDualLinkController.EventL
 
     private fun startVpnAuditTunnel() {
         val httpUrl = urlInput.text.toString().trim()
+        val udpHost = udpHostInput.text.toString().trim()
+        val udpPort = udpPortInput.text.toString().trim().toIntOrNull()
         if (httpUrl.isBlank()) {
             runner.recordVpnAudit("granted", false, false, "VPN consent is granted, but no concentrator URL is configured.")
             appendLog("VPN consent is granted, but a concentrator URL is required to establish the leased TUN.")
             return
         }
-        runCatching { controller.syncSession(httpUrl, null, null) }.onFailure { err ->
+        if (udpHost.isBlank() || udpPort == null || udpPort !in 1..65535) {
+            runner.recordVpnAudit("granted", false, false, "A reachable direct UDP host and valid port are required to establish the TUN.")
+            appendLog("Enter the public direct UDP host and a valid port before running the TUN audit.")
+            return
+        }
+        if (!runner.isLikelyEmulator() && udpHost == "10.0.2.2") {
+            runner.recordVpnAudit("granted", false, false, "10.0.2.2 is the Android emulator host alias, not a physical-device concentrator address.")
+            appendLog("10.0.2.2 is emulator-only. Enter the public UDP host for the physical-device test.")
+            return
+        }
+        runCatching { controller.syncSession(httpUrl, null, null, udpHost, udpPort, null) }.onFailure { err ->
             runner.recordVpnAudit("granted", false, false, "Invalid concentrator URL: ${err.message}")
             appendLog("VPN audit could not start: ${err.message}")
             return
@@ -271,8 +314,8 @@ class PhysicalVerificationActivity : Activity(), StrataDualLinkController.EventL
         val serviceIntent = Intent(this, StrataVpnService::class.java).apply {
             action = StrataVpnService.ACTION_START
             putExtra(StrataVpnService.EXTRA_HTTP_URL, httpUrl)
-            putExtra(StrataVpnService.EXTRA_UDP_HOST, controller.udpHost)
-            putExtra(StrataVpnService.EXTRA_UDP_PORT, controller.udpPort)
+            putExtra(StrataVpnService.EXTRA_UDP_HOST, udpHost)
+            putExtra(StrataVpnService.EXTRA_UDP_PORT, udpPort)
         }
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
