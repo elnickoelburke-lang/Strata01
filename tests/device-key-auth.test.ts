@@ -37,3 +37,35 @@ test('revoked device keys remain rejected after an attempted active resync', () 
   registry.syncKey({ ...entry, status: 'active' });
   assert.equal(registry.verifyPresentedSecret(secret).reason, 'Device key has been revoked');
 });
+
+
+test('registry capacity never evicts revoked key tombstones', () => {
+  const registry = new StrataDeviceKeyRegistry();
+  const makeEntry = (index: number, status: 'active' | 'revoked') => {
+    const secret = `sk_strata_live_${String(index).padStart(4, '0')}-${'b'.repeat(40)}`;
+    return {
+      secret,
+      entry: {
+        keyHashSha256: crypto.createHash('sha256').update(secret, 'utf8').digest('hex'),
+        keyPrefix: 'sk_strata_live_',
+        deviceName: `Device ${index}`,
+        platform: 'android' as const,
+        accountId: 'test-account',
+        status,
+      },
+    };
+  };
+
+  const revoked = makeEntry(0, 'active');
+  registry.syncKey(revoked.entry);
+  registry.syncKey({ ...revoked.entry, status: 'revoked' });
+
+  for (let i = 1; i < 512; i += 1) {
+    registry.syncKey(makeEntry(i, 'active').entry);
+  }
+  const newest = makeEntry(512, 'active');
+  registry.syncKey(newest.entry);
+
+  assert.equal(registry.verifyPresentedSecret(revoked.secret).reason, 'Device key has been revoked');
+  assert.equal(registry.verifyPresentedSecret(newest.secret).valid, true);
+});
