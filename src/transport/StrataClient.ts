@@ -138,7 +138,7 @@ export interface TransferProgress {
 }
 
 export interface ClientSnapshot {
-  status: 'connecting' | 'connected' | 'error';
+  status: 'connecting' | 'connected' | 'error' | 'disconnected';
   errorMessage?: string;
   cid: string;
   token: string;
@@ -930,6 +930,18 @@ export class StrataTransportClient {
         this.sessionRecoveryPromise = null;
       });
     return this.sessionRecoveryPromise;
+  }
+
+  public disconnect() {
+    this.closeActiveSocketsAndTimers();
+    if (this.nativeBridge.isAvailable()) this.stopNativeDualLink();
+    this.cid = '';
+    this.token = '';
+    this.serverState = null;
+    this.status = 'disconnected';
+    this.errorMessage = undefined;
+    this.logEvent('net', 'Strata connection closed by user');
+    this.emit();
   }
 
   public async connect(existing?: { cid: string; token: string }) {
