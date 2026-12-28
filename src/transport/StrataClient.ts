@@ -934,6 +934,7 @@ export class StrataTransportClient {
 
   public disconnect() {
     this.closeActiveSocketsAndTimers();
+    if (this.nativeBridge.isAvailable()) this.stopNativeDualLink();
     this.cid = '';
     this.token = '';
     this.serverState = null;
