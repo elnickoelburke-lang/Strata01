@@ -132,54 +132,66 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
         let (mut reader, mut writer) = stream.into_split();
         let mut leases: HashMap<[u8; 16], Ipv4Addr> = HashMap::new();
         let mut owners: HashMap<Ipv4Addr, [u8; 16]> = HashMap::new();
-        loop {
-            let mut length = [0u8; 4];
+        let mut ipc_buffer = Vec::new();
+        'connection: loop {
+            let mut stream_chunk = [0u8; 4096];
             tokio::select! {
-                read_result = reader.read_exact(&mut length) => {
-                    if read_result.is_err() { break; }
-                    let frame_len = u32::from_be_bytes(length) as usize;
-                    if !(HEADER_LEN..=MAX_FRAME_LEN).contains(&frame_len) { break; }
-                    let mut body = vec![0u8; frame_len];
-                    if reader.read_exact(&mut body).await.is_err() { break; }
-                    let (kind, cid, address, payload) = match parse_body(&body) {
-                        Ok(parsed) => parsed,
-                        Err(_) => break,
+                read_result = reader.read(&mut stream_chunk) => {
+                    let count = match read_result {
+                        Ok(0) | Err(_) => break 'connection,
+                        Ok(count) => count,
                     };
-                    match kind {
-                        REGISTER if payload.is_empty() => {
-                            let address_text = address.to_string();
-                            for selector in [["-D", "-s"], ["-D", "-d"]] {
-                                let status = Command::new("conntrack")
-                                    .args([selector[0], selector[1], &address_text])
-                                    .status()
-                                    .map_err(|e| format!("cannot clear stale conntrack state for lease {address}: {e}"))?;
-                                if status.code().unwrap_or(2) > 1 {
-                                    return Err(format!("failed to clear stale conntrack state for lease {address}"));
+                    ipc_buffer.extend_from_slice(&stream_chunk[..count]);
+                    if ipc_buffer.len() > MAX_FRAME_LEN * 2 + 8 { break 'connection; }
+                    loop {
+                        if ipc_buffer.len() < 4 { break; }
+                        let frame_len = u32::from_be_bytes([
+                            ipc_buffer[0], ipc_buffer[1], ipc_buffer[2], ipc_buffer[3]
+                        ]) as usize;
+                        if !(HEADER_LEN..=MAX_FRAME_LEN).contains(&frame_len) { break 'connection; }
+                        if ipc_buffer.len() < 4 + frame_len { break; }
+                        let body = ipc_buffer[4..4 + frame_len].to_vec();
+                        ipc_buffer.drain(..4 + frame_len);
+                        let (kind, cid, address, payload) = match parse_body(&body) {
+                            Ok(parsed) => parsed,
+                            Err(_) => break 'connection,
+                        };
+                        match kind {
+                            REGISTER if payload.is_empty() => {
+                                let address_text = address.to_string();
+                                for selector in [["-D", "-s"], ["-D", "-d"]] {
+                                    let status = Command::new("conntrack")
+                                        .args([selector[0], selector[1], &address_text])
+                                        .status()
+                                        .map_err(|e| format!("cannot clear stale conntrack state for lease {address}: {e}"))?;
+                                    if status.code().unwrap_or(2) > 1 {
+                                        return Err(format!("failed to clear stale conntrack state for lease {address}"));
+                                    }
+                                }
+                                if let Some(previous_cid) = owners.insert(address, cid) {
+                                    if previous_cid != cid { leases.remove(&previous_cid); }
+                                }
+                                leases.insert(cid, address);
+                                if debug { println!("[GATEWAY] registered lease address {address}"); }
+                            }
+                            UNREGISTER if payload.is_empty() => {
+                                if leases.get(&cid) == Some(&address) {
+                                    leases.remove(&cid);
+                                    owners.remove(&address);
                                 }
                             }
-                            if let Some(previous_cid) = owners.insert(address, cid) {
-                                if previous_cid != cid { leases.remove(&previous_cid); }
+                            PACKET => {
+                                if leases.get(&cid) != Some(&address) { break 'connection; }
+                                let (source, _) = match validate_packet(payload) {
+                                    Ok(pair) => pair,
+                                    Err(_) => break 'connection,
+                                };
+                                if source != address || payload.len() > usize::from(mtu) { break 'connection; }
+                                if tun_write.write_all(payload).await.is_err() { break 'connection; }
+                                if debug { println!("[GATEWAY] injected {} bytes for lease {address}", payload.len()); }
                             }
-                            leases.insert(cid, address);
-                            if debug { println!("[GATEWAY] registered lease address {address}"); }
+                            _ => break 'connection,
                         }
-                        UNREGISTER if payload.is_empty() => {
-                            if leases.get(&cid) == Some(&address) {
-                                leases.remove(&cid);
-                                owners.remove(&address);
-                            }
-                        }
-                        PACKET => {
-                            if leases.get(&cid) != Some(&address) { break; }
-                            let (source, _) = match validate_packet(payload) {
-                                Ok(pair) => pair,
-                                Err(_) => break,
-                            };
-                            if source != address || payload.len() > usize::from(mtu) { break; }
-                            if tun_write.write_all(payload).await.is_err() { break; }
-                            if debug { println!("[GATEWAY] injected {} bytes for lease {address}", payload.len()); }
-                        }
-                        _ => break,
                     }
                 }
                 tun_result = tun_read.read(&mut tun_buf) => {
@@ -192,7 +204,7 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
                     };
                     let Some(cid) = owners.get(&destination) else { continue; };
                     let frame = encode_frame(RETURN_PACKET, cid, destination, packet);
-                    if write_frame(&mut writer, &frame).await.is_err() { break; }
+                    if write_frame(&mut writer, &frame).await.is_err() { break 'connection; }
                     if debug { println!("[GATEWAY] returned {} bytes for lease {destination}", packet.len()); }
                 }
             }
