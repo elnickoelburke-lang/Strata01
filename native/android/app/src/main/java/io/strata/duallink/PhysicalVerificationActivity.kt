@@ -356,7 +356,7 @@ class PhysicalVerificationActivity : Activity(), StrataDualLinkController.EventL
                         }
                         "error" -> {
                             vpnAuditPending = false
-                            val detail = payload.optString("lastErrorMessage", "StrataVpnService failed before TUN establishment.")
+                            val detail = payload.optJSONObject("lastError")?.optString("message")?.takeIf { it.isNotBlank() } ?: "StrataVpnService failed before TUN establishment."
                             runner.recordVpnAudit(
                                 outcome = "granted",
                                 tunEstablished = false,
