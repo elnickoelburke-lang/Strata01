@@ -146,6 +146,16 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
                     };
                     match kind {
                         REGISTER if payload.is_empty() => {
+                            let address_text = address.to_string();
+                            for selector in [["-D", "-s"], ["-D", "-d"]] {
+                                let status = Command::new("conntrack")
+                                    .args([selector[0], selector[1], &address_text])
+                                    .status()
+                                    .map_err(|e| format!("cannot clear stale conntrack state for lease {address}: {e}"))?;
+                                if status.code().unwrap_or(2) > 1 {
+                                    break;
+                                }
+                            }
                             if let Some(previous_cid) = owners.insert(address, cid) {
                                 if previous_cid != cid { leases.remove(&previous_cid); }
                             }
