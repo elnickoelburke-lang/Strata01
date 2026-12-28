@@ -47,3 +47,19 @@ test('rejects malformed pools and invalid MTU values', () => {
   assert.throws(() => new TunnelIpv4LeaseAllocator('10.88.0.0/31'), /prefix/);
   assert.throws(() => new TunnelIpv4LeaseAllocator('10.88.0.0/24', 100), /MTU/);
 });
+
+test('validates IPv4 tunnel packets against the session lease and rejects malformed or fragmented packets', async () => {
+  const { isValidTunnelIpv4Packet } = await import('../src/network/TunnelIpv4LeaseAllocator.ts');
+  const packet = new Uint8Array(20);
+  packet[0] = 0x45;
+  packet[2] = 0;
+  packet[3] = 20;
+  packet.set([10, 88, 0, 10], 12);
+  assert.equal(isValidTunnelIpv4Packet(packet, '10.88.0.10'), true);
+  assert.equal(isValidTunnelIpv4Packet(packet, '10.88.0.11'), false);
+  packet[7] = 1;
+  assert.equal(isValidTunnelIpv4Packet(packet, '10.88.0.10'), false);
+  packet[7] = 0;
+  packet[3] = 19;
+  assert.equal(isValidTunnelIpv4Packet(packet, '10.88.0.10'), false);
+});
