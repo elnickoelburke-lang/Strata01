@@ -154,6 +154,7 @@ jobs:
           OUT_TEST: ${{ steps.rust_test.outcome }}
           OUT_BUILD: ${{ steps.rust_build.outcome }}
           OUT_GATEWAY_NETNS: ${{ steps.gateway_netns.outcome }}
+          OUT_GATEWAY_SYSTEMD: ${{ steps.gateway_systemd.outcome }}
         run: |
           mkdir -p ci-checks
           node -e '
@@ -163,7 +164,8 @@ jobs:
             const checks = [
               { id: "CI-RUST-1", name: "Rust Core Unit Tests (STRA v1, FEC, P-384/PQ, SemantLink v2)", category: "rust_core", provenance: "ci_unit", status: mapStatus(process.env.OUT_TEST), detail: "cargo test in native/rust-linux", observedAtIso: now },
               { id: "CI-RUST-2", name: "Rust Release Binary Compilation (x86_64-unknown-linux-gnu)", category: "rust_core", provenance: "ci_unit", status: mapStatus(process.env.OUT_BUILD), detail: "cargo build --release -> strata-native", observedAtIso: now },
-              { id: "CI-GW-3", name: "Two-Client Linux TUN + NAT + Return-Path Network Namespace Integration", category: "gateway_integration", provenance: "ci_integration", status: mapStatus(process.env.OUT_GATEWAY_NETNS), detail: "scripts/gateway/test-netns.sh: two independent lease addresses through TUN, nftables masquerade, upstream UDP echo, and Node IPC return path", observedAtIso: now }
+              { id: "CI-GW-3", name: "Two-Client Linux TUN + NAT + Return-Path Network Namespace Integration", category: "gateway_integration", provenance: "ci_integration", status: mapStatus(process.env.OUT_GATEWAY_NETNS), detail: "scripts/gateway/test-netns.sh: two independent lease addresses through TUN, nftables masquerade, upstream UDP echo, and Node IPC return path", observedAtIso: now },
+              { id: "CI-GW-4", name: "Linux Gateway systemd Unit Syntax and Directive Validation", category: "gateway_deployment", provenance: "ci_integration", status: mapStatus(process.env.OUT_GATEWAY_SYSTEMD), detail: "systemd-analyze verify against the repository gateway unit with runtime paths safely stubbed", observedAtIso: now }
             ];
             fs.writeFileSync("ci-checks/ci-rust-checks.json", JSON.stringify({ checks }, null, 2) + "\n");
           '
@@ -339,7 +341,7 @@ jobs:
                 category: "emulator_smoke",
                 provenance: "ci_emulator",
                 status: mapStatus(process.env.OUT_EMU),
-                detail: "Verified APK install & crash-free launch on GitHub Actions x86_64 AVD (NOT physical hardware)",
+                detail: "Verified APK install, verification and main Activity launches, VPN service STOP action, and VPN service manifest registration on GitHub Actions x86_64 AVD (NOT physical hardware)",
                 observedAtIso: now
               }
             ];
