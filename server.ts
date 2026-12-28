@@ -38,6 +38,7 @@ import { StrataWebAuthnMfa } from './src/security/webauthnMfa.ts';
 import { decodeReedSolomon, encodeReedSolomon } from './src/protocol/reedSolomon.ts';
 import { StrataDeviceKeyRegistry } from './src/security/deviceKeyAuth.ts';
 import { isValidTunnelIpv4Packet, TunnelIpv4LeaseAllocator, type TunnelIpv4Lease } from './src/network/TunnelIpv4LeaseAllocator.ts';
+import { GatewayIpcClient } from './src/network/GatewayIpcClient.ts';
 import {
   createStripeCheckoutSession,
   getStripeBillingConfig,
@@ -466,6 +467,17 @@ function trackUdpPeerEndpoint(
  * Encrypts a return payload (e.g., IPv4 TUN response packet) with the session's active AES-256-GCM
  * key and bonds/mirrors it down across every live NAT-tracked UDP radio endpoint.
  */
+function isValidGatewayReturnPacket(packet: Uint8Array, expectedDestination: string): boolean {
+  if (packet.byteLength < 20 || (packet[0] >> 4) !== 4) return false;
+  const ihl = (packet[0] & 0x0f) * 4;
+  if (ihl < 20 || ihl > packet.byteLength) return false;
+  const totalLength = (packet[2] << 8) | packet[3];
+  if (totalLength !== packet.byteLength) return false;
+  const fragment = (packet[6] << 8) | packet[7];
+  if ((fragment & 0x3fff) !== 0) return false;
+  return Array.from(packet.subarray(16, 20)).join('.') === expectedDestination;
+}
+
 function dispatchReturnPacketToPeers(
   udpSock: dgram.Socket,
   session: BondingSession,
@@ -4711,6 +4723,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
 
   // Real Authenticated UDP4 Dual-Link Bonding Ingress (Native Rust/Linux + Android)
   const udpServer = dgram.createSocket('udp4');
+  const gatewayIpc = new GatewayIpcClient(
+    process.env.STRATA_GATEWAY_SOCKET || '/run/strata/gateway.sock',
+    (cid, destinationIpv4, packet) => {
+      const session = sessions.get(cid);
+      if (!session || session.tunnelLease.tunnelIpv4 !== destinationIpv4) return;
+      if (!isValidGatewayReturnPacket(packet, session.tunnelLease.tunnelIpv4)) return;
+      dispatchReturnPacketToPeers(udpServer, session, TWO_WAY_TUN_STREAM_ID, packet, true);
+    }
+  );
+  gatewayIpc.connect();
   activeUdpSocketRef = udpServer;
   udpServer.on('error', (err) => {
     udpActive = false;
@@ -4785,18 +4807,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         }
         session.seenTunnelPacketKeys.add(tunnelPacketKey);
 
-        // Echo diagnostic only: preserve the leased client source as the destination of the reply.
-        const responseBuf = Buffer.from(clearIp);
-        const source = Buffer.from(responseBuf.subarray(12, 16));
-        responseBuf.copy(responseBuf, 12, 16, 20);
-        source.copy(responseBuf, 16);
-        dispatchReturnPacketToPeers(
-          udpServer,
-          session,
-          TWO_WAY_TUN_STREAM_ID,
-          new Uint8Array(responseBuf),
-          true
-        );
+        // Forward only through the privileged, lease-aware Linux gateway sidecar. No echo fallback.
+        if (!gatewayIpc.sendPacket(session.cid, session.tunnelLease.tunnelIpv4, clearIp)) {
+          gatewayIpc.connect();
+        }
       } catch {
         udpAuthFailures += 1;
         return;
@@ -4885,6 +4899,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         }
       }
     }
+    gatewayIpc.close();
     await new Promise<void>((resolve) => wss.close(() => resolve()));
     await new Promise<void>((resolve) => server.close(() => resolve()));
     try {
