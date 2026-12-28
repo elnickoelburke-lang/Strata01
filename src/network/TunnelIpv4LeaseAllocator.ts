@@ -97,3 +97,23 @@ export class TunnelIpv4LeaseAllocator {
     return this.leasesByCid.size;
   }
 }
+
+/** Validate an IPv4 tunnel packet and bind its source to the session's leased address. */
+export function isValidTunnelIpv4Packet(packet: Uint8Array, expectedSourceIpv4: string): boolean {
+  let expectedSource: number;
+  try {
+    expectedSource = ipv4ToNumber(expectedSourceIpv4);
+  } catch {
+    return false;
+  }
+  if (packet.byteLength < 20 || (packet[0] >>> 4) !== 4) return false;
+  const headerLength = (packet[0] & 0x0f) * 4;
+  if (headerLength < 20 || headerLength > packet.byteLength) return false;
+  const totalLength = (packet[2] << 8) | packet[3];
+  if (totalLength !== packet.byteLength || totalLength < headerLength) return false;
+  const fragmentField = (packet[6] << 8) | packet[7];
+  // Fragment reassembly is not implemented; reject MF and non-zero fragment offsets.
+  if ((fragmentField & 0x3fff) !== 0) return false;
+  const source = ((packet[12] * 0x1000000) + (packet[13] << 16) + (packet[14] << 8) + packet[15]) >>> 0;
+  return source === expectedSource;
+}
