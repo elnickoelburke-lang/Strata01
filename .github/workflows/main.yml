@@ -130,6 +130,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nftables conntrack iproute2
           sudo bash scripts/gateway/test-netns.sh native/rust-linux/target/release/strata-native
+      - name: Validate installed systemd gateway service unit
+        id: gateway_systemd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y systemd
+          sudo groupadd --system strata || true
+          sed \
+            -e 's#^EnvironmentFile=.*#EnvironmentFile=-/dev/null#' \
+            -e 's#^ExecStartPre=.*#ExecStartPre=/bin/true#' \
+            -e 's#^ExecStart=.*#ExecStart=/bin/true#' \
+            -e 's#^ExecStopPost=.*#ExecStopPost=/bin/true#' \
+            deploy/systemd/strata-gateway.service > /tmp/strata-gateway-ci.service
+          sudo systemd-analyze verify /tmp/strata-gateway-ci.service
       - name: Upload Linux binary artifact
         uses: actions/upload-artifact@v4
         with:
@@ -141,6 +154,7 @@ jobs:
           OUT_TEST: ${{ steps.rust_test.outcome }}
           OUT_BUILD: ${{ steps.rust_build.outcome }}
           OUT_GATEWAY_NETNS: ${{ steps.gateway_netns.outcome }}
+          OUT_GATEWAY_SYSTEMD: ${{ steps.gateway_systemd.outcome }}
         run: |
           mkdir -p ci-checks
           node -e '
@@ -150,7 +164,8 @@ jobs:
             const checks = [
               { id: "CI-RUST-1", name: "Rust Core Unit Tests (STRA v1, FEC, P-384/PQ, SemantLink v2)", category: "rust_core", provenance: "ci_unit", status: mapStatus(process.env.OUT_TEST), detail: "cargo test in native/rust-linux", observedAtIso: now },
               { id: "CI-RUST-2", name: "Rust Release Binary Compilation (x86_64-unknown-linux-gnu)", category: "rust_core", provenance: "ci_unit", status: mapStatus(process.env.OUT_BUILD), detail: "cargo build --release -> strata-native", observedAtIso: now },
-              { id: "CI-GW-3", name: "Two-Client Linux TUN + NAT + Return-Path Network Namespace Integration", category: "gateway_integration", provenance: "ci_integration", status: mapStatus(process.env.OUT_GATEWAY_NETNS), detail: "scripts/gateway/test-netns.sh: two independent lease addresses through TUN, nftables masquerade, upstream UDP echo, and Node IPC return path", observedAtIso: now }
+              { id: "CI-GW-3", name: "Two-Client Linux TUN + NAT + Return-Path Network Namespace Integration", category: "gateway_integration", provenance: "ci_integration", status: mapStatus(process.env.OUT_GATEWAY_NETNS), detail: "scripts/gateway/test-netns.sh: two independent lease addresses through TUN, nftables masquerade, upstream UDP echo, and Node IPC return path", observedAtIso: now },
+              { id: "CI-GW-4", name: "Linux Gateway systemd Unit Syntax and Directive Validation", category: "gateway_deployment", provenance: "ci_integration", status: mapStatus(process.env.OUT_GATEWAY_SYSTEMD), detail: "systemd-analyze verify against the repository gateway unit with runtime paths safely stubbed", observedAtIso: now }
             ];
             fs.writeFileSync("ci-checks/ci-rust-checks.json", JSON.stringify({ checks }, null, 2) + "\n");
           '
@@ -298,6 +313,14 @@ jobs:
             adb logcat -d AndroidRuntime:E '*:S' | tee /tmp/android-runtime.log
             ! grep -q "FATAL EXCEPTION" /tmp/android-runtime.log
             echo "PhysicalVerificationActivity launched cleanly on AVD (ci_emulator)."
+            adb shell am start -W -n io.strata.duallink.verify/io.strata.duallink.MainActivity
+            sleep 2
+            adb shell dumpsys package io.strata.duallink.verify > /tmp/strata-package.txt
+            grep -q 'io.strata.duallink.StrataVpnService' /tmp/strata-package.txt
+            grep -q 'android.net.VpnService' /tmp/strata-package.txt
+            adb logcat -d AndroidRuntime:E '*:S' | tee /tmp/android-runtime-final.log
+            ! grep -q "FATAL EXCEPTION" /tmp/android-runtime-final.log
+            echo "main Activity launch and VPN service manifest registration verified on AVD (ci_emulator)."
       - name: Emit machine-readable Emulator Smoke checks JSON (provenance=ci_emulator)
         if: always()
         env:
@@ -315,7 +338,7 @@ jobs:
                 category: "emulator_smoke",
                 provenance: "ci_emulator",
                 status: mapStatus(process.env.OUT_EMU),
-                detail: "Verified APK install & crash-free launch on GitHub Actions x86_64 AVD (NOT physical hardware)",
+                detail: "Verified APK install, verification and main Activity launches, and VPN service manifest registration on GitHub Actions x86_64 AVD (NOT physical hardware)",
                 observedAtIso: now
               }
             ];
