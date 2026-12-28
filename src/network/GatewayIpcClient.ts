@@ -87,7 +87,7 @@ export class GatewayIpcClient {
 
   sendPacket(cid: string, sourceIpv4: string, packet: Uint8Array): boolean {
     const socket = this.socket;
-    if (!socket || !socket.writable || !socket.connecting && socket.destroyed) return false;
+    if (!socket || !socket.writable || socket.connecting || socket.destroyed) return false;
     const leaseKey = `${cid.toLowerCase()}:${sourceIpv4}`;
     const register = this.registeredLeases.has(leaseKey) ? null : encodeFrame(REGISTER, cid, sourceIpv4);
     const payload = encodeFrame(PACKET, cid, sourceIpv4, packet);
