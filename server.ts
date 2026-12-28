@@ -1971,6 +1971,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       network: {
         ...session.tunnelLease,
         leaseExpiresAt: session.lastActivityAt + SESSION_TTL_MS,
+        gatewayReady: gatewayIpc?.isConnected ?? false,
       },
       state: serializeSessionState(session),
     });
