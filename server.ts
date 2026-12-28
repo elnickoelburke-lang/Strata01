@@ -37,7 +37,7 @@ import { StrataAuditLedger } from './src/security/auditLog.ts';
 import { StrataWebAuthnMfa } from './src/security/webauthnMfa.ts';
 import { decodeReedSolomon, encodeReedSolomon } from './src/protocol/reedSolomon.ts';
 import { StrataDeviceKeyRegistry } from './src/security/deviceKeyAuth.ts';
-import { TunnelIpv4LeaseAllocator, type TunnelIpv4Lease } from './src/network/TunnelIpv4LeaseAllocator.ts';
+import { isValidTunnelIpv4Packet, TunnelIpv4LeaseAllocator, type TunnelIpv4Lease } from './src/network/TunnelIpv4LeaseAllocator.ts';
 import {
   createStripeCheckoutSession,
   getStripeBillingConfig,
@@ -229,6 +229,7 @@ interface BondingSession {
   totalDuplicatesDeduped: number;
   totalReplaysRejected: number;
   seenFrameKeys: Set<string>;
+  seenTunnelPacketKeys: Set<string>;
   recentIngestWindow: IngestWindowSample[];
   highestSeqByStream: Map<number, number>;
   lastMeasuredRttMs: number;
@@ -1109,6 +1110,7 @@ function createSession(initialIp: string): BondingSession {
     totalDuplicatesDeduped: 0,
     totalReplaysRejected: 0,
     seenFrameKeys: new Set(),
+    seenTunnelPacketKeys: new Set(),
     recentIngestWindow: [],
     highestSeqByStream: new Map(),
     lastMeasuredRttMs: 25,
@@ -3292,8 +3294,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
       ip.writeUInt16BE(seqNum & 0xffff, 4);
       ip[8] = 64; // TTL
       ip[9] = 17; // UDP
-      // Src: 10.88.0.2
-      ip[12] = 10; ip[13] = 88; ip[14] = 0; ip[15] = 2;
+      // Src: session-specific leased tunnel address
+      ip.set(session.tunnelLease.tunnelIpv4.split('.').map(Number), 12);
       // Dst: 10.88.0.1
       ip[16] = 10; ip[17] = 88; ip[18] = 0; ip[19] = 1;
       body.copy(ip, 20);
@@ -4768,13 +4770,26 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
           decodedPre.frame.pathSlot,
           decodedPre.frame.payload
         );
-        // Swap IPv4 src/dst (bytes 12..15 <-> 16..19) if valid IPv4 header and bond back down all live peers
-        const responseBuf = Buffer.from(clearIp);
-        if (responseBuf.byteLength >= 20 && (responseBuf[0] >> 4) === 4) {
-          const src = Buffer.from(responseBuf.subarray(12, 16));
-          responseBuf.copy(responseBuf, 12, 16, 20);
-          src.copy(responseBuf, 16);
+        // Only accept a well-formed, unfragmented IPv4 packet sourced from this session's lease.
+        if (!isValidTunnelIpv4Packet(clearIp, session.tunnelLease.tunnelIpv4)) {
+          udpAuthFailures += 1;
+          return;
         }
+        // Mirrored copies can arrive on different path slots; inject each logical packet once.
+        const tunnelPacketKey = `${verified.epoch}:${decodedPre.frame.globalSeq}`;
+        if (session.seenTunnelPacketKeys.has(tunnelPacketKey)) return;
+        while (session.seenTunnelPacketKeys.size >= 8192) {
+          const oldestKey = session.seenTunnelPacketKeys.values().next().value;
+          if (oldestKey === undefined) break;
+          session.seenTunnelPacketKeys.delete(oldestKey);
+        }
+        session.seenTunnelPacketKeys.add(tunnelPacketKey);
+
+        // Echo diagnostic only: preserve the leased client source as the destination of the reply.
+        const responseBuf = Buffer.from(clearIp);
+        const source = Buffer.from(responseBuf.subarray(12, 16));
+        responseBuf.copy(responseBuf, 12, 16, 20);
+        source.copy(responseBuf, 16);
         dispatchReturnPacketToPeers(
           udpServer,
           session,
