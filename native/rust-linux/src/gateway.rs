@@ -163,7 +163,7 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
                                 Ok(pair) => pair,
                                 Err(_) => break,
                             };
-                            if source != address { break; }
+                            if source != address || payload.len() > usize::from(mtu) { break; }
                             if tun_write.write_all(payload).await.is_err() { break; }
                         }
                         _ => break,
