@@ -6,6 +6,7 @@ const PACKET = 2;
 const RETURN_PACKET = 4;
 const HEADER_LENGTH = 26;
 const MAX_FRAME_LENGTH = 9026;
+const MAX_QUEUED_BYTES = 2 * 1024 * 1024;
 
 export type GatewayReturnHandler = (cid: string, destinationIpv4: string, packet: Uint8Array) => void;
 
@@ -40,6 +41,7 @@ export class GatewayIpcClient {
   private buffer = Buffer.alloc(0);
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
+  private queueDrops = 0;
   private readonly registeredLeases = new Set<string>();
   private readonly socketPath: string;
   private readonly onReturnPacket: GatewayReturnHandler;
@@ -47,6 +49,10 @@ export class GatewayIpcClient {
   constructor(socketPath: string, onReturnPacket: GatewayReturnHandler) {
     this.socketPath = socketPath;
     this.onReturnPacket = onReturnPacket;
+  }
+
+  get droppedPackets(): number {
+    return this.queueDrops;
   }
 
   get isConnected(): boolean {
@@ -87,7 +93,12 @@ export class GatewayIpcClient {
     const payload = encodeFrame(PACKET, cid, sourceIpv4, packet);
     if (!payload || (!register && !this.registeredLeases.has(leaseKey))) return false;
     try {
-      socket.write(register ? Buffer.concat([register, payload]) : payload);
+      const frame = register ? Buffer.concat([register, payload]) : payload;
+      if (socket.writableLength + frame.length > MAX_QUEUED_BYTES) {
+        this.queueDrops += 1;
+        return false;
+      }
+      socket.write(frame);
       if (register) this.registeredLeases.add(leaseKey);
       return true;
     } catch {
