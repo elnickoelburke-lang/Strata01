@@ -130,6 +130,23 @@ class StrataVpnService : VpnService() {
                 }
                 .getOrNull() ?: return@launch
 
+            runCatching {
+                if (p384.currentKeys == null) {
+                    val slot = rm.activeSlots().firstOrNull() ?: 0
+                    p384.handshakeOrRotate(
+                        httpBaseUrl = httpUrl,
+                        cidHex = creds.cidHex,
+                        cidBytes = creds.cidBytes,
+                        token = creds.token,
+                        isRotation = false,
+                        connectionFactory = { u -> rm.openPinnedHttpConnection(slot, u) },
+                    )
+                }
+            }.onFailure { err ->
+                controller.notifyVpnStateChanged("error", "P-384 handshake failed: ${err.message}")
+                return@launch
+            }
+
             val lease = creds.network ?: run {
                 controller.notifyVpnStateChanged("error", "Session bootstrap did not provide a tunnel IPv4 lease")
                 stopForegroundCompat()
@@ -150,23 +167,6 @@ class StrataVpnService : VpnService() {
             }
             tunInterface = pfd
             controller.notifyVpnStateChanged("active")
-
-            runCatching {
-                if (p384.currentKeys == null) {
-                    val slot = rm.activeSlots().firstOrNull() ?: 0
-                    p384.handshakeOrRotate(
-                        httpBaseUrl = httpUrl,
-                        cidHex = creds.cidHex,
-                        cidBytes = creds.cidBytes,
-                        token = creds.token,
-                        isRotation = false,
-                        connectionFactory = { u -> rm.openPinnedHttpConnection(slot, u) },
-                    )
-                }
-            }.onFailure { err ->
-                controller.notifyVpnStateChanged("error", "P-384 handshake failed: ${err.message}")
-                return@launch
-            }
 
             val remoteAddr = InetAddress.getByName(udpHost)
             val tunIn = FileInputStream(pfd.fileDescriptor)
