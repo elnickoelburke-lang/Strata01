@@ -123,8 +123,12 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
     fs::set_permissions(path, fs::Permissions::from_mode(0o660)).map_err(|e| format!("cannot secure gateway IPC socket: {e}"))?;
     println!("[GATEWAY] TUN {tun_name} at {cidr}, MTU {mtu}; awaiting authenticated Node IPC");
 
-    let tun = tokio::fs::File::from_std(tun);
-    let (mut tun_read, mut tun_write) = tokio::io::split(tun);
+    let flags = unsafe { libc::fcntl(tun.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(tun.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(format!("cannot set gateway TUN nonblocking mode: {}", io::Error::last_os_error()));
+    }
+    let tun = tokio::io::unix::AsyncFd::new(tun)
+        .map_err(|e| format!("cannot register gateway TUN with async I/O: {e}"))?;
     let mut tun_buf = vec![0u8; usize::from(mtu).max(1500)];
     loop {
         let (stream, _) = listener.accept().await.map_err(|e| format!("gateway IPC accept failed: {e}"))?;
@@ -210,9 +214,30 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
                                     if debug { println!("[GATEWAY] rejected packet source/MTU mismatch"); }
                                     break 'connection;
                                 }
-                                if tun_write.write_all(payload).await.is_err() {
-                                    if debug { println!("[GATEWAY] TUN injection failed"); }
-                                    break 'connection;
+                                let mut write_guard = match tun.writable().await {
+                                    Ok(guard) => guard,
+                                    Err(error) => {
+                                        if debug { println!("[GATEWAY] TUN writable wait failed: {error}"); }
+                                        break 'connection;
+                                    }
+                                };
+                                let write_result = write_guard.try_io(|inner| {
+                                    let written = unsafe {
+                                        libc::write(inner.get_ref().as_raw_fd(), payload.as_ptr() as *const _, payload.len())
+                                    };
+                                    if written < 0 { Err(io::Error::last_os_error()) } else { Ok(written as usize) }
+                                });
+                                match write_result {
+                                    Ok(Ok(written)) if written == payload.len() => {}
+                                    Ok(Ok(written)) => {
+                                        if debug { println!("[GATEWAY] partial TUN injection: {written}/{} bytes", payload.len()); }
+                                        break 'connection;
+                                    }
+                                    Ok(Err(error)) => {
+                                        if debug { println!("[GATEWAY] TUN injection error: {error}"); }
+                                        break 'connection;
+                                    }
+                                    Err(_) => continue,
                                 }
                                 if debug { println!("[GATEWAY] injected {} bytes for lease {address}", payload.len()); }
                             }
@@ -220,8 +245,19 @@ pub async fn run_gateway(socket_path: &str, tun_name: &str, gateway_ipv4: &str, 
                         }
                     }
                 }
-                tun_result = tun_read.read(&mut tun_buf) => {
-                    let count = tun_result.map_err(|e| format!("gateway TUN read failed: {e}"))?;
+                tun_result = tun.readable() => {
+                    let mut read_guard = tun_result.map_err(|e| format!("gateway TUN readiness failed: {e}"))?;
+                    let read_result = read_guard.try_io(|inner| {
+                        let count = unsafe {
+                            libc::read(inner.get_ref().as_raw_fd(), tun_buf.as_mut_ptr() as *mut _, tun_buf.len())
+                        };
+                        if count < 0 { Err(io::Error::last_os_error()) } else { Ok(count as usize) }
+                    });
+                    let count = match read_result {
+                        Ok(Ok(count)) => count,
+                        Ok(Err(error)) => return Err(format!("gateway TUN read failed: {error}")),
+                        Err(_) => continue,
+                    };
                     if count == 0 { continue; }
                     let packet = &tun_buf[..count];
                     let (_, destination) = match validate_packet(packet) {
