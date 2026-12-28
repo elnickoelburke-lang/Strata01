@@ -43,6 +43,7 @@ cleanup() {
     ip -n "$GW_NS" -s link show "$UPLINK" >&2
     ip -n "$GW_NS" route show >&2
     ip -n "$GW_NS" route get 198.51.100.2 >&2
+    ip netns exec "$GW_NS" sysctl net.ipv4.ip_forward net.ipv4.conf.all.forwarding net.ipv4.conf.strata-gw0.forwarding net.ipv4.conf.strata-veth0.forwarding >&2
     ip -n "$UP_NS" -s link show "$PEER" >&2
     ip netns exec "$UP_NS" ss -lunp >&2
     ip netns exec "$GW_NS" nft list table inet strata_gateway >&2
