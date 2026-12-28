@@ -30,9 +30,8 @@ The gateway is a separate privileged process. The Node.js concentrator remains u
 4. Configure the administrator-selected upstream interface. Do not guess the interface name:
 
    ```sh
-   STRATA_GATEWAY_UPLINK=<physical-uplink-interface> \
-     sudo --preserve-env=STRATA_GATEWAY_UPLINK \
-     /path/to/Strata01/scripts/gateway/configure-forwarding.sh
+   sudo env STRATA_GATEWAY_UPLINK=<physical-uplink-interface> \
+     bash /path/to/Strata01/scripts/gateway/configure-forwarding.sh
    ```
 
 5. Start/restart the Node concentrator with `STRATA_GATEWAY_SOCKET=/run/strata/gateway.sock`. Session bootstrap and join responses report `network.gatewayReady=true` only while the sidecar IPC socket is connected. Android and Linux clients refuse to establish the tunnel if it is false.
