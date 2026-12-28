@@ -4,6 +4,8 @@ set -euo pipefail
 TUN_IFACE="${STRATA_GATEWAY_TUN:-strata-gw0}"
 UPLINK_IFACE="${STRATA_GATEWAY_UPLINK:-}"
 POOL_CIDR="${STRATA_TUNNEL_POOL_CIDR:-10.88.0.0/24}"
+GATEWAY_IPV4="${STRATA_GATEWAY_IPV4:-10.88.0.1}"
+MTU="${STRATA_GATEWAY_MTU:-1380}"
 TABLE="strata_gateway"
 
 if [[ -z "$UPLINK_IFACE" ]]; then
@@ -25,9 +27,18 @@ if [[ ! "$POOL_CIDR" =~ ^10\.[0-9]{1,3}\.[0-9]{1,3}\.0/24$ ]]; then
   exit 2
 fi
 if ! ip link show dev "$TUN_IFACE" >/dev/null 2>&1; then
-  echo "Gateway TUN interface $TUN_IFACE does not exist; start the gateway sidecar first" >&2
+  ip tuntap add dev "$TUN_IFACE" mode tun group strata
+fi
+if [[ ! "$GATEWAY_IPV4" =~ ^10\.[0-9]{1,3}\.[0-9]{1,3}\.1$ ]]; then
+  echo "Gateway IPv4 must be the .1 address in the configured 10.x.x.0/24 pool" >&2
   exit 2
 fi
+if [[ ! "$MTU" =~ ^[0-9]{3,4}$ ]] || (( MTU < 576 || MTU > 9000 )); then
+  echo "Invalid gateway MTU" >&2
+  exit 2
+fi
+ip addr replace "$GATEWAY_IPV4/24" dev "$TUN_IFACE"
+ip link set dev "$TUN_IFACE" mtu "$MTU" up
 if ! ip link show dev "$UPLINK_IFACE" >/dev/null 2>&1; then
   echo "Upstream interface $UPLINK_IFACE does not exist" >&2
   exit 2
