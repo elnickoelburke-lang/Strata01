@@ -795,3 +795,52 @@ pub async fn run_field_failover_demo(
     );
     Ok(())
 }
+
+
+#[cfg(test)]
+mod tunnel_network_config_tests {
+    use super::TunnelNetworkConfig;
+
+    fn valid_config() -> TunnelNetworkConfig {
+        TunnelNetworkConfig {
+            tunnel_ipv4: "10.88.0.10".into(),
+            gateway_ipv4: "10.88.0.1".into(),
+            prefix_length: 32,
+            mtu: 1380,
+            lease_id: "lease-test-01".into(),
+        }
+    }
+
+    #[test]
+    fn accepts_valid_session_lease() {
+        assert!(valid_config().validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_ipv4_addresses() {
+        let mut config = valid_config();
+        config.tunnel_ipv4 = "10.88.0.999".into();
+        assert!(config.validate().unwrap_err().contains("invalid IPv4"));
+    }
+
+    #[test]
+    fn rejects_unsupported_prefix_length() {
+        let mut config = valid_config();
+        config.prefix_length = 24;
+        assert!(config.validate().unwrap_err().contains("/32"));
+    }
+
+    #[test]
+    fn rejects_out_of_range_mtu() {
+        let mut config = valid_config();
+        config.mtu = 300;
+        assert!(config.validate().unwrap_err().contains("MTU"));
+    }
+
+    #[test]
+    fn rejects_missing_lease_identity() {
+        let mut config = valid_config();
+        config.lease_id = "  ".into();
+        assert!(config.validate().unwrap_err().contains("lease ID"));
+    }
+}
