@@ -32,7 +32,18 @@ if [[ ! -c /dev/net/tun ]]; then
 fi
 
 cleanup() {
+  local exit_status=$?
   set +e
+  if [[ "$exit_status" -ne 0 ]]; then
+    echo "Gateway network-namespace diagnostics (exit $exit_status):" >&2
+    [[ -f /tmp/strata-gateway-sidecar.log ]] && cat /tmp/strata-gateway-sidecar.log >&2
+    [[ -f /tmp/strata-gateway-upstream.log ]] && cat /tmp/strata-gateway-upstream.log >&2
+    ip -s link show "$TUN" >&2
+    ip -s link show "$UPLINK" >&2
+    ip -n "$NS" route show >&2
+    nft list table inet strata_gateway >&2
+    conntrack -L -f ipv4 2>/dev/null | grep -E '10\.88\.0\.(10|11)|198\.51\.100\.2' >&2 || true
+  fi
   if [[ -n "${GATEWAY_PID:-}" ]]; then
     kill "$GATEWAY_PID" >/dev/null 2>&1
     wait "$GATEWAY_PID" >/dev/null 2>&1
@@ -74,6 +85,7 @@ s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
 s.bind(("198.51.100.2",9999))
 while True:
  data,peer=s.recvfrom(4096)
+ print("received",peer,data,flush=True)
  s.sendto(b"reply:"+data,peer)
 ' >/tmp/strata-gateway-upstream.log 2>&1 &
 UPSTREAM_PID=$!
