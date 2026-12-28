@@ -4730,7 +4730,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     process.env.STRATA_GATEWAY_SOCKET || '/run/strata/gateway.sock',
     (cid, destinationIpv4, packet) => {
       const session = sessions.get(cid);
-      if (!session || session.tunnelLease.tunnelIpv4 !== destinationIpv4) return;
+      if (!session || session.tunnelLease.tunnelIpv4 !== destinationIpv4 || packet.byteLength > session.tunnelLease.mtu) return;
       if (!isValidGatewayReturnPacket(packet, session.tunnelLease.tunnelIpv4)) return;
       dispatchReturnPacketToPeers(udpServer, session, TWO_WAY_TUN_STREAM_ID, packet, true);
     }
@@ -4796,7 +4796,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
           decodedPre.frame.payload
         );
         // Only accept a well-formed, unfragmented IPv4 packet sourced from this session's lease.
-        if (!isValidTunnelIpv4Packet(clearIp, session.tunnelLease.tunnelIpv4)) {
+        if (clearIp.byteLength > session.tunnelLease.mtu || !isValidTunnelIpv4Packet(clearIp, session.tunnelLease.tunnelIpv4)) {
           udpAuthFailures += 1;
           return;
         }
